@@ -3,8 +3,11 @@ import { OllamaClient } from '../ai-bridge/ollama-client';
 import { PromptBuilder } from '../ai-bridge/prompt-builder';
 import { AstParser } from '../context/ast-parser';
 import { DependencyMap } from '../context/dependency-map';
+import { StaticAnalyzer } from '../context/static-analyzer';
 import { PatchApplier } from '../patcher/apply-patch';
 import { DiffGenerator } from '../patcher/diff-generator';
+import { PatchValidator } from '../patcher/patch-validator';
+import { ReportPanel } from '../ui/report-panel';
 import { ConfigService } from '../utils/config';
 import { ValidatorLogger } from '../utils/logger';
 import { FsListener } from '../watcher/fs-listener';
@@ -19,7 +22,7 @@ let activeDisposables: vscode.Disposable[] = [];
 /**
  * Main VS Code extension activation entrypoint.
  * Wires all services using Dependency Inversion, starts the debounced file listener,
- * and registers all commands and quick-fix providers.
+ * and registers all commands, quick-fixes, inline CodeLenses, and the local report panel.
  *
  * @param context - Extension lifecycle context supplied by VS Code.
  */
@@ -29,10 +32,13 @@ export function activate(context: vscode.ExtensionContext): void {
   const configService = new ConfigService(logger);
   const astParser = new AstParser(logger);
   const dependencyMap = new DependencyMap(logger);
+  const staticAnalyzer = new StaticAnalyzer();
   const promptBuilder = new PromptBuilder();
   const ollamaClient = new OllamaClient(configService, logger);
+  const patchValidator = new PatchValidator(staticAnalyzer);
   const diffGenerator = new DiffGenerator(logger);
   const patchApplier = new PatchApplier(logger);
+  const reportPanel = new ReportPanel();
   const fsListener = new FsListener(configService, logger);
 
   const controller = new ValidatorController({
@@ -41,10 +47,13 @@ export function activate(context: vscode.ExtensionContext): void {
     fsListener,
     astParser,
     dependencyMap,
+    staticAnalyzer,
     promptBuilder,
     ollamaClient,
+    patchValidator,
     diffGenerator,
     patchApplier,
+    reportPanel,
   });
 
   const commandDisposables = controller.register();
@@ -57,6 +66,7 @@ export function activate(context: vscode.ExtensionContext): void {
     dependencyMap,
     astParser,
     diffGenerator,
+    reportPanel,
     fsListener,
     controller,
     ...commandDisposables,
@@ -66,6 +76,7 @@ export function activate(context: vscode.ExtensionContext): void {
     fsListener,
     controller,
     ...commandDisposables,
+    reportPanel,
     diffGenerator,
     astParser,
     dependencyMap,
@@ -82,8 +93,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
 /**
  * Extension deactivation hook.
- * Disposes listeners, clears timers, releases in-memory AST caches, and purges temporary
- * cache/diff directories from `os.tmpdir()`.
+ * Disposes listeners, cancels active requests/timers, releases in-memory AST caches,
+ * and purges temporary cache/diff directories from `os.tmpdir()`.
  */
 export function deactivate(): void {
   // Dispose in reverse initialization order so downstream components finish logging cleanly.

@@ -38,7 +38,6 @@ export class ReportPanel implements vscode.Disposable {
   private messageDisposable: vscode.Disposable | undefined;
   private closeDisposable: vscode.Disposable | undefined;
   private actions: ReportPanelActions | undefined;
-  private lastSnapshot: ReportSnapshot | undefined;
 
   /**
    * Binds action handlers used when the user interacts with dashboard controls.
@@ -55,8 +54,6 @@ export class ReportPanel implements vscode.Disposable {
    * @param snapshot - Current health, index metrics, issues, and pending patches.
    */
   public show(snapshot: ReportSnapshot): void {
-    this.lastSnapshot = snapshot;
-
     if (this.panel) {
       this.panel.reveal(vscode.ViewColumn.Beside, true);
       this.panel.webview.html = this.buildHtml(snapshot);
@@ -90,7 +87,6 @@ export class ReportPanel implements vscode.Disposable {
    * @param snapshot - Latest snapshot data.
    */
   public updateIfOpen(snapshot: ReportSnapshot): void {
-    this.lastSnapshot = snapshot;
     if (this.panel) {
       this.panel.webview.html = this.buildHtml(snapshot);
     }

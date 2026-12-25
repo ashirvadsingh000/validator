@@ -1,4 +1,4 @@
-import { ApiReference, ValidationIssue } from './types';
+import type { ApiReference, ValidationIssue } from './types';
 
 /**
  * Rule definition executed locally during instant zero-latency static validation.

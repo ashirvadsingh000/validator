@@ -1,5 +1,5 @@
-import { IStaticAnalyzer } from '../context/static-analyzer';
-import { PatchRiskLevel, PatchValidationReport } from '../context/types';
+import type { IStaticAnalyzer } from '../context/static-analyzer';
+import type { PatchRiskLevel, PatchValidationReport } from '../context/types';
 
 /**
  * Contract for evaluating AI-proposed patches for structural integrity and safety.

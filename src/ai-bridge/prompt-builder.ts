@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { AstChangeSummary, DependentFileContext, ValidationIssue } from '../context/types';
+import type { AstChangeSummary, DependentFileContext, ValidationIssue } from '../context/types';
 import { ValidatorError, ValidatorErrorCode } from '../utils/errors';
 
 /**
