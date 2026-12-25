@@ -28,6 +28,11 @@ export interface PatchRequest {
   readonly knownIssues?: readonly ValidationIssue[];
   /** Optional compiler/test feedback fed back during closed-loop APR retries. */
   readonly verificationFeedback?: string;
+  /** Learned accepted/rejected patch examples from local {@link FeedbackMemory}. */
+  readonly feedbackGuidance?: {
+    readonly acceptedPatterns: readonly string[];
+    readonly rejectedPatterns: readonly string[];
+  };
   /** Optional context window token budget (defaults to `8192`). */
   readonly numCtx?: number;
   /** Hint controlling whether the model focuses on quick detection or surgical patch synthesis. */
@@ -155,6 +160,19 @@ export class PromptBuilder implements IPromptBuilder {
       sections.push(
         `PREVIOUS PATCH FAILED LOCAL VERIFICATION — FIX THESE ERRORS:\n${this.truncate(request.verificationFeedback, 2400)}`,
       );
+    }
+
+    if (request.feedbackGuidance) {
+      const memoryLines: string[] = [];
+      for (const p of request.feedbackGuidance.rejectedPatterns) {
+        memoryLines.push(`- AVOID (previously rejected in this repo): ${p}`);
+      }
+      for (const p of request.feedbackGuidance.acceptedPatterns) {
+        memoryLines.push(`- PREFER (previously accepted in this repo): ${p}`);
+      }
+      if (memoryLines.length > 0) {
+        sections.push(`LOCAL REPOSITORY FEEDBACK MEMORY:\n${memoryLines.join('\n')}`);
+      }
     }
 
     if (request.sourceText.length > sourceBudget) {

@@ -1,19 +1,28 @@
 import * as vscode from 'vscode';
+import { FeedbackMemory } from '../ai-bridge/feedback-memory';
 import { OllamaClient } from '../ai-bridge/ollama-client';
 import { PromptBuilder } from '../ai-bridge/prompt-builder';
 import { ResponseCache } from '../ai-bridge/response-cache';
 import { AstParser } from '../context/ast-parser';
 import { DependencyMap } from '../context/dependency-map';
+import { EntropyScanner } from '../context/entropy-scanner';
+import { FlowSafetyAnalyzer } from '../context/flow-safety-analyzer';
 import { GraphAnalyzer } from '../context/graph-analyzer';
 import { HybridRag } from '../context/hybrid-rag';
+import { PerfLeakAnalyzer } from '../context/perf-leak-analyzer';
+import { SchemaDriftValidator } from '../context/schema-drift-validator';
 import { StaticAnalyzer } from '../context/static-analyzer';
+import { SupplyChainAuditor } from '../context/supply-chain-auditor';
 import { TaintAnalyzer } from '../context/taint-analyzer';
 import { TreeSitterAdapter } from '../context/tree-sitter-adapter';
 import { SarifExporter } from '../export/sarif-exporter';
 import { GitReviewer } from '../git/git-reviewer';
+import { HotspotAnalyzer } from '../git/hotspot-analyzer';
 import { PatchApplier } from '../patcher/apply-patch';
 import { DiffGenerator } from '../patcher/diff-generator';
+import { MutationValidator } from '../patcher/mutation-validator';
 import { PatchValidator } from '../patcher/patch-validator';
+import { TestGenerator } from '../patcher/test-generator';
 import { TransactionManager } from '../patcher/transaction-manager';
 import { VerificationRunner } from '../patcher/verification-loop';
 import { ReportPanel } from '../ui/report-panel';
@@ -47,13 +56,22 @@ export function activate(context: vscode.ExtensionContext): void {
   const hybridRag = new HybridRag();
   const staticAnalyzer = new StaticAnalyzer();
   const taintAnalyzer = new TaintAnalyzer();
+  const entropyScanner = new EntropyScanner();
+  const perfLeakAnalyzer = new PerfLeakAnalyzer();
+  const flowSafetyAnalyzer = new FlowSafetyAnalyzer();
+  const schemaDriftValidator = new SchemaDriftValidator();
+  const supplyChainAuditor = new SupplyChainAuditor();
   const policyLoader = new PolicyLoader();
   const sarifExporter = new SarifExporter();
   const gitReviewer = new GitReviewer();
+  const hotspotAnalyzer = new HotspotAnalyzer();
   const promptBuilder = new PromptBuilder();
   const responseCache = new ResponseCache();
+  const feedbackMemory = new FeedbackMemory();
   const ollamaClient = new OllamaClient(configService, logger);
   const patchValidator = new PatchValidator(staticAnalyzer);
+  const mutationValidator = new MutationValidator();
+  const testGenerator = new TestGenerator();
   const diffGenerator = new DiffGenerator(logger);
   const patchApplier = new PatchApplier(logger);
   const transactionManager = new TransactionManager(patchApplier, logger);
@@ -72,13 +90,22 @@ export function activate(context: vscode.ExtensionContext): void {
     hybridRag,
     staticAnalyzer,
     taintAnalyzer,
+    entropyScanner,
+    perfLeakAnalyzer,
+    flowSafetyAnalyzer,
+    schemaDriftValidator,
+    supplyChainAuditor,
     policyLoader,
     sarifExporter,
     gitReviewer,
+    hotspotAnalyzer,
     promptBuilder,
     responseCache,
+    feedbackMemory,
     ollamaClient,
     patchValidator,
+    mutationValidator,
+    testGenerator,
     diffGenerator,
     patchApplier,
     transactionManager,
@@ -89,7 +116,6 @@ export function activate(context: vscode.ExtensionContext): void {
   const commandDisposables = controller.register();
   fsListener.start();
 
-  // Order disposables so dependents stop before the logger and config service they report to.
   activeDisposables = [
     logger,
     configService,
@@ -120,7 +146,7 @@ export function activate(context: vscode.ExtensionContext): void {
     logger,
   );
 
-  logger.info('Local-First, Self-Healing Code Validator v2.0 activated (zero-telemetry mode).', {
+  logger.info('Local-First, Self-Healing Code Validator v3.0 activated (zero-telemetry mode).', {
     endpoint: configService.getConfig().ollamaEndpoint,
     model: configService.getConfig().model,
     fastModel: configService.getConfig().fastModel,

@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import type { OllamaHealthStatus } from '../ai-bridge/ollama-client';
 import type {
   ArchitectureReport,
+  HotspotReport,
   InferenceMetrics,
   ValidationIssue,
   WorkspaceIndexStats,
@@ -17,6 +18,8 @@ export interface ReportSnapshot {
   readonly health: OllamaHealthStatus;
   readonly stats: WorkspaceIndexStats;
   readonly architecture: ArchitectureReport;
+  readonly hotspots: HotspotReport;
+  readonly feedbackStats: { readonly accepted: number; readonly rejected: number; readonly edited: number };
   readonly cacheStats: { readonly entries: number; readonly hits: number; readonly misses: number };
   readonly lastMetrics?: InferenceMetrics;
   readonly parserEngine: 'structural' | 'web-tree-sitter';
@@ -37,6 +40,9 @@ export interface ReportPanelActions {
   onReviewStaged(): void;
   onExportSarif(): void;
   onInstallHook(): void;
+  onAnalyzeHotspots(): void;
+  onAuditSupplyChain(): void;
+  onResetMemory(): void;
   onRefresh(): void;
 }
 
@@ -178,6 +184,15 @@ export class ReportPanel implements vscode.Disposable {
       case 'installHook':
         this.actions.onInstallHook();
         break;
+      case 'analyzeHotspots':
+        this.actions.onAnalyzeHotspots();
+        break;
+      case 'auditSupplyChain':
+        this.actions.onAuditSupplyChain();
+        break;
+      case 'resetMemory':
+        this.actions.onResetMemory();
+        break;
       case 'refresh':
         this.actions.onRefresh();
         break;
@@ -216,6 +231,7 @@ export class ReportPanel implements vscode.Disposable {
         : snapshot.pendingPatches.map((patch) => this.renderPatchCard(patch)).join('');
 
     const archHtml = this.renderArchitecture(snapshot.architecture);
+    const hotspotsHtml = this.renderHotspots(snapshot.hotspots);
 
     const issuesHtml =
       totalIssues === 0
@@ -313,15 +329,17 @@ export class ReportPanel implements vscode.Disposable {
 <body>
   <header>
     <div>
-      <h1>Local Code Validator v2.0</h1>
+      <h1>Local Code Validator v3.0</h1>
       <div class="meta">Zero-Telemetry &middot; Endpoint: ${this.escapeHtml(snapshot.health.endpoint)} &middot; Parser: ${this.escapeHtml(snapshot.parserEngine)}</div>
-      <div class="meta">${metricsMeta} &middot; Cache: ${snapshot.cacheStats.hits} hit / ${snapshot.cacheStats.misses} miss (${snapshot.cacheStats.entries} entries)</div>
+      <div class="meta">${metricsMeta} &middot; Memory: ${snapshot.feedbackStats.accepted} accepted / ${snapshot.feedbackStats.rejected} rejected / ${snapshot.feedbackStats.edited} edited</div>
     </div>
     <div class="actions">
       <span class="badge ${statusClass}">${this.escapeHtml(statusLabel)}</span>
+      <button class="secondary" data-cmd="analyzeHotspots">Git Hotspots</button>
+      <button class="secondary" data-cmd="auditSupplyChain">Audit Supply Chain</button>
       <button class="secondary" data-cmd="reviewStaged">Review Git Staged</button>
       <button class="secondary" data-cmd="exportSarif">Export SARIF</button>
-      <button class="secondary" data-cmd="installHook">Install Pre-Commit</button>
+      <button class="secondary" data-cmd="resetMemory">Reset Memory</button>
       <button class="secondary" data-cmd="reindex">Re-index</button>
       <button class="secondary" data-cmd="refresh">Refresh</button>
     </div>
@@ -338,6 +356,9 @@ export class ReportPanel implements vscode.Disposable {
 
   <h2>Pending Self-Healing Patches</h2>
   ${patchesHtml}
+
+  <h2>Behavioral Defect Hotspots (Churn &times; Complexity)</h2>
+  ${hotspotsHtml}
 
   <h2>Architecture Insights (Tarjan SCC &amp; Coupling)</h2>
   ${archHtml}
@@ -359,6 +380,33 @@ export class ReportPanel implements vscode.Disposable {
   </script>
 </body>
 </html>`;
+  }
+
+  /**
+   * Renders behavioral Git hotspots and temporal coupling edges.
+   */
+  private renderHotspots(report: HotspotReport): string {
+    if (report.hotspots.length === 0 && report.temporalCoupling.length === 0) {
+      return '<p class="muted">Click "Git Hotspots" to score churn &times; complexity &times; authorship across recent commits.</p>';
+    }
+
+    const items = report.hotspots
+      .slice(0, 8)
+      .map(
+        (h) =>
+          `<div class="issue"><span class="badge warn">RISK ${h.riskScore}</span> <strong>${this.escapeHtml(h.relativePath)}</strong> — ${h.commits} commit(s), ${h.distinctAuthors} author(s), complexity ${h.complexity}</div>`,
+      )
+      .join('');
+
+    const couplings = report.temporalCoupling
+      .slice(0, 5)
+      .map(
+        (c) =>
+          `<div class="issue"><span class="badge">CO-CHANGE ${c.sharedCommits}x</span> ${this.escapeHtml(c.fileA)} &harr; ${this.escapeHtml(c.fileB)}</div>`,
+      )
+      .join('');
+
+    return `<div class="card"><div class="meta">Analyzed ${report.analyzedCommits} commit(s)</div>${items}${couplings}</div>`;
   }
 
   /**
@@ -412,6 +460,9 @@ export class ReportPanel implements vscode.Disposable {
         : v.verificationStatus === 'failed'
           ? '<span class="badge err">APR FAILED</span>'
           : '';
+    const mutBadge = v.mutationReport
+      ? `<span class="badge ${v.mutationReport.overfittingSignals.length > 0 ? 'err' : 'ok'}">Mutation ${v.mutationReport.mutationScore}%</span>`
+      : '';
     const blockingHtml = v.blockingErrors
       .map((err) => `<div class="meta" style="color:#f85149;">BLOCKED: ${this.escapeHtml(err)}</div>`)
       .join('');
@@ -424,6 +475,7 @@ export class ReportPanel implements vscode.Disposable {
         <strong>${this.escapeHtml(fileName)}</strong>
         <div class="actions" style="margin-top:0;">
           ${verBadge}
+          ${mutBadge}
           <span class="badge ${badgeClass}">${v.confidenceScore}% confidence &middot; ${this.escapeHtml(v.riskLevel.toUpperCase())} risk</span>
         </div>
       </div>

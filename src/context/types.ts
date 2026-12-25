@@ -119,20 +119,31 @@ export interface DependentFileContext {
 /**
  * Origin engine that emitted a validation issue.
  */
-export type IssueSource = 'static' | 'taint' | 'contract' | 'policy' | 'architecture' | 'ai';
+export type IssueSource =
+  | 'static'
+  | 'taint'
+  | 'entropy'
+  | 'perf'
+  | 'flow'
+  | 'supply-chain'
+  | 'schema-drift'
+  | 'contract'
+  | 'policy'
+  | 'architecture'
+  | 'hotspot'
+  | 'ai';
 
 /**
- * Validation issue returned by local static analysis, taint tracking, contract checks,
- * workspace policy rules, architecture analysis, or the local LLM.
+ * Validation issue emitted by any local analyzer or the local LLM.
  */
 export interface ValidationIssue {
-  /** Severity mapped onto VS Code diagnostics. */
+  /** Severity mapped onto editor/LSP diagnostics. */
   readonly severity: 'error' | 'warning' | 'info';
-  /** Concise human-readable explanation of the logic flaw or vulnerability. */
+  /** Concise human-readable explanation of the flaw or vulnerability. */
   readonly message: string;
   /** 1-indexed line number where the issue begins. */
   readonly line: number;
-  /** Optional category (e.g., `security`, `taint`, `logic`, `contract-mismatch`). */
+  /** Optional category (e.g., `security`, `secret`, `perf`, `async`, `schema-drift`). */
   readonly category?: string;
   /** Stable rule identifier enabling inline `// validator-ignore: <ruleId>` suppression. */
   readonly ruleId?: string;
@@ -141,7 +152,7 @@ export interface ValidationIssue {
 }
 
 /**
- * Surgical search-and-replace edit emitted by local LLMs to avoid rewriting entire files.
+ * Surgical search-and-replace edit emitted by local LLMs.
  */
 export interface PatchHunk {
   /** Exact or whitespace-matched source snippet to locate. */
@@ -158,9 +169,25 @@ export interface PatchHunk {
 export type PatchRiskLevel = 'low' | 'medium' | 'high';
 
 /**
- * Outcome status of an execution-verified closed-loop APR check.
+ * Outcome status of an execution-verified or mutation-tested patch check.
  */
 export type VerificationStatus = 'skipped' | 'verified' | 'failed';
+
+/**
+ * Quantitative overfitting & robustness report produced by mutation and property-based checks.
+ */
+export interface MutationReport {
+  /** Total syntactic mutants synthesized for the patched lines. */
+  readonly mutantsGenerated: number;
+  /** Mutants caught by property probes or behavioral checks. */
+  readonly mutantsKilled: number;
+  /** Kill ratio in `[0, 100]` indicating how robust the patch/verification is. */
+  readonly mutationScore: number;
+  /** Edge-case/property probes executed (e.g., empty string, 0, -1, null). */
+  readonly propertyProbesCount: number;
+  /** Warnings flagging potential overfitting (e.g., newly introduced magic literal returns). */
+  readonly overfittingSignals: readonly string[];
+}
 
 /**
  * Quantitative safety and quality evaluation produced before displaying or applying a patch.
@@ -184,10 +211,12 @@ export interface PatchValidationReport {
   readonly blockingErrors: readonly string[];
   /** Non-blocking cautions surfaced to the developer during review. */
   readonly warnings: readonly string[];
-  /** Status of optional closed-loop verification command execution. */
+  /** Optional verification outcome. */
   readonly verificationStatus?: VerificationStatus;
-  /** Short diagnostic tail captured when verification failed. */
+  /** Optional diagnostic summary from verification. */
   readonly verificationSummary?: string;
+  /** Optional mutation/property-based overfitting report. */
+  readonly mutationReport?: MutationReport;
 }
 
 /**
@@ -228,19 +257,83 @@ export interface ArchitectureReport {
 }
 
 /**
+ * Behavioral defect hotspot computed from Git churn × complexity × author fragmentation.
+ */
+export interface HotspotEntry {
+  readonly filePath: string;
+  readonly relativePath: string;
+  readonly commits: number;
+  readonly distinctAuthors: number;
+  readonly complexity: number;
+  /** Composite risk score normalized for sorting. */
+  readonly riskScore: number;
+}
+
+/**
+ * Two files that repeatedly change together in the same Git commits (temporal coupling).
+ */
+export interface TemporalCouplingEdge {
+  readonly fileA: string;
+  readonly fileB: string;
+  readonly sharedCommits: number;
+}
+
+/**
+ * Combined behavioral hotspot and temporal coupling report.
+ */
+export interface HotspotReport {
+  readonly hotspots: readonly HotspotEntry[];
+  readonly temporalCoupling: readonly TemporalCouplingEdge[];
+  readonly analyzedCommits: number;
+}
+
+/**
+ * Local developer decision recorded by {@link FeedbackMemory}.
+ */
+export type FeedbackOutcome = 'accepted' | 'rejected' | 'edited';
+
+/**
+ * Stored feedback entry guiding future local LLM prompts without cloud telemetry.
+ */
+export interface FeedbackRecord {
+  readonly timestamp: string;
+  readonly outcome: FeedbackOutcome;
+  readonly languageId: string;
+  readonly ruleTag: string;
+  readonly summary: string;
+  readonly snippetPreview: string;
+}
+
+/**
+ * Extracted field definition used by the cross-schema drift validator.
+ */
+export interface SchemaField {
+  readonly name: string;
+  readonly type: string;
+  readonly optional: boolean;
+  readonly line: number;
+}
+
+/**
+ * Normalized data contract extracted from TypeScript DTOs, JSON Schema, or SQL tables.
+ */
+export interface ExtractedSchema {
+  readonly name: string;
+  readonly normalizedName: string;
+  readonly sourceKind: 'ts-interface' | 'sql-table' | 'json-schema';
+  readonly filePath: string;
+  readonly line: number;
+  readonly fields: readonly SchemaField[];
+}
+
+/**
  * Local streaming inference performance metrics displayed strictly inside VS Code.
  */
 export interface InferenceMetrics {
-  /** Time to first token in milliseconds. */
   readonly ttftMs: number;
-  /** Total wall-clock generation latency in milliseconds. */
   readonly totalMs: number;
-  /** Approximate streamed characters or tokens received. */
   readonly chunksReceived: number;
-  /** Estimated throughput in chunks/sec. */
   readonly throughputPerSec: number;
-  /** `true` when fulfilled from the local content-addressed cache. */
   readonly cacheHit: boolean;
-  /** Model identifier used for this call. */
   readonly model: string;
 }

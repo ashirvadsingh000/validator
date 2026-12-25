@@ -1,28 +1,39 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import type { IFeedbackMemory } from '../ai-bridge/feedback-memory';
 import type { IOllamaClient, OllamaHealthStatus } from '../ai-bridge/ollama-client';
 import type { IPromptBuilder, PatchProposal } from '../ai-bridge/prompt-builder';
 import type { IResponseCache } from '../ai-bridge/response-cache';
 import type { IAstParser } from '../context/ast-parser';
 import type { IDependencyMap } from '../context/dependency-map';
+import type { IEntropyScanner } from '../context/entropy-scanner';
+import type { IFlowSafetyAnalyzer } from '../context/flow-safety-analyzer';
 import type { IGraphAnalyzer } from '../context/graph-analyzer';
 import type { IHybridRag } from '../context/hybrid-rag';
+import type { IPerfLeakAnalyzer } from '../context/perf-leak-analyzer';
+import type { ISchemaDriftValidator } from '../context/schema-drift-validator';
 import type { IStaticAnalyzer } from '../context/static-analyzer';
+import type { ISupplyChainAuditor } from '../context/supply-chain-auditor';
 import type { ITaintAnalyzer } from '../context/taint-analyzer';
 import type { ISyntaxTreeEngine } from '../context/tree-sitter-adapter';
 import type {
   ApiReference,
   ArchitectureReport,
+  ExtractedSchema,
+  HotspotReport,
   InferenceMetrics,
   ParsedSymbol,
   ValidationIssue,
 } from '../context/types';
 import type { ISarifExporter } from '../export/sarif-exporter';
 import type { IGitReviewer } from '../git/git-reviewer';
+import type { IHotspotAnalyzer } from '../git/hotspot-analyzer';
 import type { IPatchApplier } from '../patcher/apply-patch';
 import { DIFF_URI_SCHEME, type IDiffGenerator } from '../patcher/diff-generator';
+import type { IMutationValidator } from '../patcher/mutation-validator';
 import type { IPatchValidator } from '../patcher/patch-validator';
+import type { ITestGenerator } from '../patcher/test-generator';
 import type { ITransactionManager } from '../patcher/transaction-manager';
 import type { IVerificationRunner } from '../patcher/verification-loop';
 import type { ReportPanel, ReportSnapshot } from '../ui/report-panel';
@@ -47,6 +58,10 @@ export const COMMAND_IDS = {
   reviewStagedDiff: 'validator.reviewStagedDiff',
   exportSarif: 'validator.exportSarif',
   installPreCommitHook: 'validator.installPreCommitHook',
+  analyzeHotspots: 'validator.analyzeHotspots',
+  auditSupplyChain: 'validator.auditSupplyChain',
+  generateRegressionTest: 'validator.generateRegressionTest',
+  resetFeedbackMemory: 'validator.resetFeedbackMemory',
   ignoreRuleOnLine: 'validator.ignoreRuleOnLine',
 } as const;
 
@@ -64,13 +79,22 @@ export interface ValidatorControllerDeps {
   readonly hybridRag: IHybridRag;
   readonly staticAnalyzer: IStaticAnalyzer;
   readonly taintAnalyzer: ITaintAnalyzer;
+  readonly entropyScanner: IEntropyScanner;
+  readonly perfLeakAnalyzer: IPerfLeakAnalyzer;
+  readonly flowSafetyAnalyzer: IFlowSafetyAnalyzer;
+  readonly schemaDriftValidator: ISchemaDriftValidator;
+  readonly supplyChainAuditor: ISupplyChainAuditor;
   readonly policyLoader: IPolicyLoader;
   readonly sarifExporter: ISarifExporter;
   readonly gitReviewer: IGitReviewer;
+  readonly hotspotAnalyzer: IHotspotAnalyzer;
   readonly promptBuilder: IPromptBuilder;
   readonly responseCache: IResponseCache;
+  readonly feedbackMemory: IFeedbackMemory;
   readonly ollamaClient: IOllamaClient;
   readonly patchValidator: IPatchValidator;
+  readonly mutationValidator: IMutationValidator;
+  readonly testGenerator: ITestGenerator;
   readonly diffGenerator: IDiffGenerator;
   readonly patchApplier: IPatchApplier;
   readonly transactionManager: ITransactionManager;
@@ -97,6 +121,7 @@ export class ValidatorController
   private readonly activeRequests = new Map<string, AbortController>();
   private readonly localIssuesByFile = new Map<string, readonly ValidationIssue[]>();
   private readonly aiIssuesByFile = new Map<string, readonly ValidationIssue[]>();
+  private readonly schemasByFile = new Map<string, readonly ExtractedSchema[]>();
   private readonly disposables: vscode.Disposable[] = [];
   private lastHealth: OllamaHealthStatus;
   private lastMetrics: InferenceMetrics | undefined;
@@ -104,6 +129,11 @@ export class ValidatorController
     circularCycles: [],
     couplingHotspots: [],
     deadExportCandidates: [],
+  };
+  private lastHotspots: HotspotReport = {
+    hotspots: [],
+    temporalCoupling: [],
+    analyzedCommits: 0,
   };
   private indexingInProgress = false;
   private disposed = false;
@@ -165,6 +195,15 @@ export class ValidatorController
       onInstallHook: () => {
         this.handleInstallPreCommitHook();
       },
+      onAnalyzeHotspots: () => {
+        void this.handleAnalyzeHotspots();
+      },
+      onAuditSupplyChain: () => {
+        this.handleAuditSupplyChain();
+      },
+      onResetMemory: () => {
+        this.handleResetFeedbackMemory();
+      },
       onRefresh: () => {
         void this.handleCheckOllamaStatus(false).then(() => {
           this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
@@ -205,6 +244,18 @@ export class ValidatorController
       vscode.commands.registerCommand(COMMAND_IDS.exportSarif, () => this.handleExportSarif()),
       vscode.commands.registerCommand(COMMAND_IDS.installPreCommitHook, () =>
         this.handleInstallPreCommitHook(),
+      ),
+      vscode.commands.registerCommand(COMMAND_IDS.analyzeHotspots, () =>
+        this.handleAnalyzeHotspots(),
+      ),
+      vscode.commands.registerCommand(COMMAND_IDS.auditSupplyChain, () =>
+        this.handleAuditSupplyChain(),
+      ),
+      vscode.commands.registerCommand(COMMAND_IDS.generateRegressionTest, () =>
+        this.handleGenerateRegressionTest(),
+      ),
+      vscode.commands.registerCommand(COMMAND_IDS.resetFeedbackMemory, () =>
+        this.handleResetFeedbackMemory(),
       ),
       vscode.commands.registerCommand(
         COMMAND_IDS.ignoreRuleOnLine,
@@ -374,9 +425,18 @@ export class ValidatorController
       this.deps.astParser.removeSnapshot(filePath);
       this.deps.dependencyMap.removeFile(filePath);
       this.deps.hybridRag.removeFile(filePath);
+      this.deps.feedbackMemory.record({
+        timestamp: new Date().toISOString(),
+        outcome: 'accepted',
+        languageId: this.inferLanguageId(filePath),
+        ruleTag: pending.proposal.issues[0]?.ruleId ?? 'self-heal',
+        summary: pending.proposal.summary,
+        snippetPreview: pending.proposedContent.slice(0, 120),
+      });
       this.deps.diffGenerator.clearPendingPatch(filePath);
       this.localIssuesByFile.delete(filePath);
       this.aiIssuesByFile.delete(filePath);
+      this.schemasByFile.delete(filePath);
       this.diagnostics.delete(event.uri);
       this.codeLensEmitter.fire();
       this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
@@ -830,10 +890,23 @@ export class ValidatorController
             finalProposal.patchedCode,
             languageId,
           );
+          const mutReport = await this.deps.mutationValidator.evaluate(
+            sourceText,
+            finalProposal.patchedCode,
+            languageId,
+          );
+          const mergedWarnings = [
+            ...baseValidation.warnings,
+            ...mutReport.overfittingSignals,
+          ];
           const validation = {
             ...baseValidation,
+            warnings: mergedWarnings,
+            riskLevel:
+              mutReport.overfittingSignals.length > 0 ? ('high' as const) : baseValidation.riskLevel,
             verificationStatus,
             verificationSummary,
+            mutationReport: mutReport,
           };
 
           await this.deps.diffGenerator.showSideBySideDiff(
@@ -931,11 +1004,29 @@ export class ValidatorController
       this.deps.dependencyMap.getProvidedRoutes(),
     );
     const taintIssues = this.deps.taintAnalyzer.analyze(sourceText, languageId, symbols);
+    const entropyIssues = this.deps.entropyScanner.scan(sourceText, resolvedPath);
+    const perfIssues = this.deps.perfLeakAnalyzer.analyze(sourceText, languageId);
+    const flowIssues = this.deps.flowSafetyAnalyzer.analyze(sourceText, languageId);
+    this.schemasByFile.set(
+      resolvedPath,
+      this.deps.schemaDriftValidator.extractSchemas(sourceText, resolvedPath, languageId),
+    );
+    const allSchemas = Array.from(this.schemasByFile.values()).flat();
+    const driftIssues = this.deps.schemaDriftValidator.detectDrift(allSchemas).get(resolvedPath) ?? [];
     const archIssues = this.deps.graphAnalyzer.toIssuesForFile(resolvedPath, this.lastArchitecture);
     const customIssues = this.deps.policyLoader.runCustomRules(sourceText, languageId, policy);
 
     const combined = this.deps.policyLoader.applyToIssues(
-      [...staticIssues, ...taintIssues, ...archIssues, ...customIssues],
+      [
+        ...staticIssues,
+        ...taintIssues,
+        ...entropyIssues,
+        ...perfIssues,
+        ...flowIssues,
+        ...driftIssues,
+        ...archIssues,
+        ...customIssues,
+      ],
       policy,
     );
 
@@ -1027,6 +1118,7 @@ export class ValidatorController
           relatedFiles,
           knownIssues,
           verificationFeedback,
+          feedbackGuidance: this.deps.feedbackMemory.getGuidance(languageId),
           numCtx: cfg.numCtx,
           mode,
         });
@@ -1126,6 +1218,14 @@ export class ValidatorController
         },
         this.getWorkspaceRoots(),
       );
+      this.deps.feedbackMemory.record({
+        timestamp: new Date().toISOString(),
+        outcome: 'accepted',
+        languageId: this.inferLanguageId(filePath),
+        ruleTag: pending.proposal.issues[0]?.ruleId ?? 'self-heal',
+        summary: pending.proposal.summary,
+        snippetPreview: pending.proposedContent.slice(0, 120),
+      });
       this.deps.diffGenerator.clearPendingPatch(filePath);
       this.aiIssuesByFile.delete(filePath);
       this.localIssuesByFile.delete(filePath);
@@ -1163,6 +1263,17 @@ export class ValidatorController
    * Discards a staged patch proposal without modifying disk.
    */
   private rejectPatchForPath(filePath: string): void {
+    const pending = this.deps.diffGenerator.getPendingPatch(filePath);
+    if (pending) {
+      this.deps.feedbackMemory.record({
+        timestamp: new Date().toISOString(),
+        outcome: 'rejected',
+        languageId: this.inferLanguageId(filePath),
+        ruleTag: pending.proposal.issues[0]?.ruleId ?? 'self-heal',
+        summary: pending.proposal.summary,
+        snippetPreview: pending.proposedContent.slice(0, 120),
+      });
+    }
     this.deps.diffGenerator.clearPendingPatch(filePath);
     this.codeLensEmitter.fire();
     this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
@@ -1286,6 +1397,89 @@ export class ValidatorController
   }
 
   /**
+   * Computes behavioral defect hotspots (Git churn × complexity × authorship) and temporal coupling.
+   */
+  private async handleAnalyzeHotspots(): Promise<void> {
+    const rootPath = this.getWorkspaceRoots()[0];
+    if (!rootPath) {
+      vscode.window.showWarningMessage('Open a Git workspace folder to analyze hotspots.');
+      return;
+    }
+
+    this.lastHotspots = await this.deps.hotspotAnalyzer.analyze(
+      rootPath,
+      this.deps.astParser.getAllSnapshots(),
+    );
+    this.deps.reportPanel.show(this.buildReportSnapshot());
+    vscode.window.showInformationMessage(
+      `Analyzed ${this.lastHotspots.analyzedCommits} commits: ${this.lastHotspots.hotspots.length} hotspot(s), ${this.lastHotspots.temporalCoupling.length} coupled pair(s).`,
+    );
+  }
+
+  /**
+   * Runs offline supply-chain auditing across `package.json`, `package-lock.json`, and `requirements.txt`.
+   */
+  private handleAuditSupplyChain(): void {
+    const rootPath = this.getWorkspaceRoots()[0];
+    if (!rootPath) {
+      vscode.window.showWarningMessage('Open a workspace folder to audit manifests.');
+      return;
+    }
+
+    const findings = this.deps.supplyChainAuditor.auditWorkspace(rootPath);
+    let total = 0;
+    for (const [filePath, issues] of findings.entries()) {
+      this.localIssuesByFile.set(filePath, issues);
+      this.publishMergedDiagnostics(vscode.Uri.file(filePath), filePath, '');
+      total += issues.length;
+    }
+    this.deps.reportPanel.show(this.buildReportSnapshot());
+    vscode.window.showInformationMessage(`Supply-chain audit complete: ${total} finding(s) across ${findings.size} manifest(s).`);
+  }
+
+  /**
+   * Synthesizes a targeted regression unit test matching the active workspace test runner.
+   */
+  private async handleGenerateRegressionTest(): Promise<void> {
+    const uri = this.resolveTargetUri();
+    const rootPath = this.getWorkspaceRoots()[0];
+    if (!uri || !rootPath) {
+      vscode.window.showWarningMessage('Open a workspace source file to generate a regression test.');
+      return;
+    }
+
+    const resolvedPath = path.resolve(uri.fsPath);
+    const snapshot = this.deps.astParser.getSnapshot(resolvedPath);
+    const primarySymbol = snapshot?.symbols[0]?.name ?? 'targetFn';
+    const issues = this.localIssuesByFile.get(resolvedPath) ?? [];
+    const generated = this.deps.testGenerator.generate(
+      resolvedPath,
+      rootPath,
+      this.inferLanguageId(resolvedPath),
+      primarySymbol,
+      issues,
+    );
+
+    const doc = await vscode.workspace.openTextDocument({
+      language: generated.framework === 'pytest' ? 'python' : 'typescript',
+      content: generated.content,
+    });
+    await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+    vscode.window.showInformationMessage(
+      `Generated ${generated.framework} regression test preview for ${path.basename(generated.suggestedPath)}.`,
+    );
+  }
+
+  /**
+   * Clears all locally persisted patch feedback memory.
+   */
+  private handleResetFeedbackMemory(): void {
+    this.deps.feedbackMemory.reset();
+    this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
+    vscode.window.showInformationMessage('Local feedback learning memory cleared.');
+  }
+
+  /**
    * Builds a fresh snapshot consumed by {@link ReportPanel}.
    */
   private buildReportSnapshot(): ReportSnapshot {
@@ -1313,6 +1507,8 @@ export class ValidatorController
       health: this.lastHealth,
       stats: { ...baseStats, circularCycles: this.lastArchitecture.circularCycles.length },
       architecture: this.lastArchitecture,
+      hotspots: this.lastHotspots,
+      feedbackStats: this.deps.feedbackMemory.getStats(),
       cacheStats: this.deps.responseCache.getStats(),
       lastMetrics: this.lastMetrics,
       parserEngine: this.deps.treeSitter.engineName,

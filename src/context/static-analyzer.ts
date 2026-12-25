@@ -97,14 +97,7 @@ const STATIC_RULES: readonly StaticRule[] = [
     pattern: /rejectUnauthorized\s*:\s*false/,
     message: 'TLS certificate verification is disabled (`rejectUnauthorized: false`).',
   },
-  {
-    ruleId: 'sec-hardcoded-secret',
-    category: 'security',
-    severity: 'error',
-    pattern:
-      /\b(?:api[_-]?key|client[_-]?secret|jwt[_-]?secret|password|passwd|private[_-]?key|auth[_-]?token)\b\s*[:=]\s*['"][A-Za-z0-9_\-./+=]{12,}['"]/i,
-    message: 'Possible hardcoded credential detected. Load secrets from environment variables or a secure vault.',
-  },
+  // Hardcoded credential & key detection is owned by `EntropyScanner` (Shannon entropy + prefixes).
   {
     ruleId: 'sec-py-pickle',
     category: 'security',
