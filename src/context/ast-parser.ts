@@ -6,7 +6,8 @@ import { createTwoFilesPatch } from 'diff';
 import type * as vscode from 'vscode';
 import { ValidatorError, ValidatorErrorCode } from '../utils/errors';
 import { ILogger } from '../utils/logger';
-import {
+import type { ISyntaxTreeEngine } from './tree-sitter-adapter';
+import type {
   ApiReference,
   AstChangeSummary,
   FileAstSnapshot,
@@ -41,6 +42,13 @@ export interface IAstParser extends vscode.Disposable {
    * @returns Cached snapshot or `undefined`.
    */
   getSnapshot(filePath: string): FileAstSnapshot | undefined;
+
+  /**
+   * Returns a read-only view of all snapshots currently cached in memory.
+   *
+   * @returns Map of canonical file paths to snapshots.
+   */
+  getAllSnapshots(): ReadonlyMap<string, FileAstSnapshot>;
 
   /**
    * Evicts a file's snapshot from memory and removes its temporary cache file.
@@ -154,6 +162,7 @@ const MAX_MEMORY_SNAPSHOTS = 200;
  */
 export class AstParser implements IAstParser {
   private readonly logger: ILogger;
+  private readonly treeSitter?: ISyntaxTreeEngine;
   private readonly cacheDir: string;
   private readonly snapshots = new Map<string, FileAstSnapshot>();
   private disposed = false;
@@ -162,9 +171,11 @@ export class AstParser implements IAstParser {
    * Constructs a new {@link AstParser} with an isolated temporary cache directory.
    *
    * @param logger - Local diagnostic logger.
+   * @param treeSitter - Optional `web-tree-sitter` adapter; falls back to structural parsing.
    */
-  public constructor(logger: ILogger) {
+  public constructor(logger: ILogger, treeSitter?: ISyntaxTreeEngine) {
     this.logger = logger;
+    this.treeSitter = treeSitter;
     this.cacheDir = path.join(os.tmpdir(), `local-code-validator-ast-${process.pid}`);
     this.ensureCacheDirectory();
   }
@@ -205,9 +216,16 @@ export class AstParser implements IAstParser {
         };
       }
 
-      // TODO (Phase 2): Integrate web-tree-sitter WASM grammars for full CST accuracy across languages.
       const lines = sourceText.split(/\r?\n/);
-      const symbols = this.extractSymbols(lines, languageId);
+      const treeSitterSymbols = this.treeSitter?.tryParseSymbols(
+        normalizedPath,
+        sourceText,
+        languageId,
+      );
+      const symbols = treeSitterSymbols ?? this.extractSymbols(lines, languageId);
+      const parserEngine: FileAstSnapshot['parserEngine'] = treeSitterSymbols
+        ? 'web-tree-sitter'
+        : 'structural';
       const imports = this.extractImports(lines, languageId);
       const exports = this.extractExports(lines, languageId);
       const apiReferences = this.extractApiReferences(lines);
@@ -222,6 +240,7 @@ export class AstParser implements IAstParser {
         exports,
         apiReferences,
         parsedAt: new Date().toISOString(),
+        parserEngine,
       };
 
       const changeSummary = this.computeDelta(normalizedPath, previous, snapshot);
@@ -243,6 +262,13 @@ export class AstParser implements IAstParser {
    */
   public getSnapshot(filePath: string): FileAstSnapshot | undefined {
     return this.snapshots.get(path.resolve(filePath));
+  }
+
+  /**
+   * {@inheritDoc IAstParser.getAllSnapshots}
+   */
+  public getAllSnapshots(): ReadonlyMap<string, FileAstSnapshot> {
+    return this.snapshots;
   }
 
   /**

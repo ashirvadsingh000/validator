@@ -49,6 +49,13 @@ export interface IDependencyMap extends vscode.Disposable {
   getStats(): WorkspaceIndexStats;
 
   /**
+   * Returns a read-only view of the directed forward import graph for Tarjan SCC analysis.
+   *
+   * @returns Map of file path to imported file paths.
+   */
+  getForwardGraph(): ReadonlyMap<string, ReadonlySet<string>>;
+
+  /**
    * Records the completion timestamp of a workspace-wide indexing pass.
    */
   markIndexCompleted(): void;
@@ -248,6 +255,13 @@ export class DependencyMap implements IDependencyMap {
       importEdges,
       lastIndexedAt: this.lastIndexedAt,
     };
+  }
+
+  /**
+   * {@inheritDoc IDependencyMap.getForwardGraph}
+   */
+  public getForwardGraph(): ReadonlyMap<string, ReadonlySet<string>> {
+    return this.forwardImports;
   }
 
   /**

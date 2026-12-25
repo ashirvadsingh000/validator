@@ -9,13 +9,25 @@ import { assertLocalEndpoint } from './path-security';
 export interface ValidatorConfig {
   /** Validated loopback HTTP(S) URL for the local Ollama instance. */
   readonly ollamaEndpoint: string;
-  /** Local model tag (e.g., `codellama`, `deepseek-coder`). */
+  /** Primary local coding model tag used for deep patch synthesis. */
   readonly model: string;
+  /** Optional smaller/faster model tag used for background checks (defaults to `model`). */
+  readonly fastModel: string;
+  /** Optional local embedding model used for hybrid BM25 + vector RAG. */
+  readonly embeddingModel: string;
+  /** Context window size passed to Ollama `options.num_ctx`. */
+  readonly numCtx: number;
+  /** Ollama `keep_alive` duration keeping weights warm in local RAM/VRAM. */
+  readonly keepAlive: string;
+  /** Whether to stream Ollama NDJSON responses for real-time local progress feedback. */
+  readonly enableStreaming: boolean;
+  /** Whether to cache identical inference requests locally in `os.tmpdir()`. */
+  readonly enableResponseCache: boolean;
   /** File-change debounce delay in milliseconds. */
   readonly debounceMs: number;
   /** Whether background LLM validation runs automatically on debounced edits/saves. */
   readonly enableAutoValidation: boolean;
-  /** Whether instant offline static security/logic checks run on every debounced change. */
+  /** Whether instant offline static security, taint, and API contract checks run on changes. */
   readonly enableStaticAnalysis: boolean;
   /** Whether the workspace dependency graph is pre-indexed on activation. */
   readonly enableWorkspaceIndexing: boolean;
@@ -23,6 +35,14 @@ export interface ValidatorConfig {
   readonly maxIndexedFiles: number;
   /** Per-attempt local Ollama request timeout in milliseconds. */
   readonly requestTimeoutMs: number;
+  /** Opt-in flag enabling closed-loop APR verification command execution. */
+  readonly enableVerificationLoop: boolean;
+  /** Allowlisted local verification command (e.g., `npm test` or `tsc --noEmit`). */
+  readonly verificationCommand: string;
+  /** Maximum repair iterations in the closed-loop verification engine. */
+  readonly verificationMaxIterations: number;
+  /** Timeout in milliseconds per verification command run. */
+  readonly verificationTimeoutMs: number;
   /** Low sampling temperature promoting deterministic JSON patches. */
   readonly temperature: number;
   /** Minimum severity emitted by the local logger. */
@@ -46,30 +66,32 @@ export interface IConfigService extends vscode.Disposable {
   readonly onDidChangeConfig: vscode.Event<ValidatorConfig>;
 }
 
-/**
- * Configuration defaults mirroring `package.json` `contributes.configuration`.
- */
 const DEFAULT_CONFIG: ValidatorConfig = {
   ollamaEndpoint: 'http://127.0.0.1:11434',
   model: 'codellama',
+  fastModel: '',
+  embeddingModel: 'nomic-embed-text',
+  numCtx: 8192,
+  keepAlive: '15m',
+  enableStreaming: true,
+  enableResponseCache: true,
   debounceMs: 1500,
   enableAutoValidation: true,
   enableStaticAnalysis: true,
   enableWorkspaceIndexing: true,
   maxIndexedFiles: 400,
   requestTimeoutMs: 30000,
+  enableVerificationLoop: false,
+  verificationCommand: '',
+  verificationMaxIterations: 2,
+  verificationTimeoutMs: 30000,
   temperature: 0.1,
   logLevel: 'info',
 };
 
 const VALID_LOG_LEVELS: ReadonlySet<LogLevel> = new Set(['debug', 'info', 'warn', 'error']);
 const MODEL_NAME_PATTERN = /^[a-zA-Z0-9._:/-]+$/;
-const MIN_DEBOUNCE_MS = 250;
-const MAX_DEBOUNCE_MS = 30000;
-const MIN_INDEX_FILES = 25;
-const MAX_INDEX_FILES = 5000;
-const MIN_TIMEOUT_MS = 3000;
-const MAX_TIMEOUT_MS = 180000;
+const KEEP_ALIVE_PATTERN = /^-?\d+(?:ns|us|ms|s|m|h)?$/;
 
 /**
  * Manages extension settings with strict validation and loopback-only enforcement.
@@ -121,7 +143,6 @@ export class ConfigService implements IConfigService {
 
   /**
    * Reads raw values from VS Code workspace settings and coerces/validates every field.
-   * Falls back to safe local defaults when a user supplies an invalid or non-local value.
    *
    * @returns Validated {@link ValidatorConfig}.
    */
@@ -132,7 +153,6 @@ export class ConfigService implements IConfigService {
     let ollamaEndpoint = DEFAULT_CONFIG.ollamaEndpoint;
     try {
       const validated = assertLocalEndpoint(endpointRaw);
-      // Remove trailing slash so endpoint joins remain deterministic.
       ollamaEndpoint = validated.toString().replace(/\/+$/, '');
     } catch (error: unknown) {
       this.logger.error(
@@ -144,43 +164,58 @@ export class ConfigService implements IConfigService {
       );
     }
 
-    const modelRaw = raw.get<string>('model', DEFAULT_CONFIG.model).trim();
-    const model = this.validateModelName(modelRaw);
-
-    const debounceRaw = raw.get<number>('debounceMs', DEFAULT_CONFIG.debounceMs);
-    const debounceMs = this.clampNumber(debounceRaw, MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS, 'debounceMs');
-
-    const enableAutoValidation = raw.get<boolean>(
-      'enableAutoValidation',
-      DEFAULT_CONFIG.enableAutoValidation,
+    const model = this.validateModelName(
+      raw.get<string>('model', DEFAULT_CONFIG.model).trim(),
+      DEFAULT_CONFIG.model,
     );
-    const enableStaticAnalysis = raw.get<boolean>(
-      'enableStaticAnalysis',
-      DEFAULT_CONFIG.enableStaticAnalysis,
-    );
-    const enableWorkspaceIndexing = raw.get<boolean>(
-      'enableWorkspaceIndexing',
-      DEFAULT_CONFIG.enableWorkspaceIndexing,
+    const fastModelRaw = raw.get<string>('fastModel', DEFAULT_CONFIG.fastModel).trim();
+    const fastModel = fastModelRaw.length > 0 ? this.validateModelName(fastModelRaw, model) : model;
+    const embeddingModel = this.validateModelName(
+      raw.get<string>('embeddingModel', DEFAULT_CONFIG.embeddingModel).trim(),
+      DEFAULT_CONFIG.embeddingModel,
     );
 
-    const maxIndexedRaw = raw.get<number>('maxIndexedFiles', DEFAULT_CONFIG.maxIndexedFiles);
+    const keepAliveRaw = raw.get<string>('keepAlive', DEFAULT_CONFIG.keepAlive).trim();
+    const keepAlive = KEEP_ALIVE_PATTERN.test(keepAliveRaw)
+      ? keepAliveRaw
+      : DEFAULT_CONFIG.keepAlive;
+
+    const debounceMs = this.clampNumber(
+      raw.get<number>('debounceMs', DEFAULT_CONFIG.debounceMs),
+      250,
+      30000,
+      'debounceMs',
+    );
+    const numCtx = this.clampIntegerSafe(
+      raw.get<number>('numCtx', DEFAULT_CONFIG.numCtx),
+      1024,
+      65536,
+      DEFAULT_CONFIG.numCtx,
+    );
     const maxIndexedFiles = this.clampIntegerSafe(
-      maxIndexedRaw,
-      MIN_INDEX_FILES,
-      MAX_INDEX_FILES,
+      raw.get<number>('maxIndexedFiles', DEFAULT_CONFIG.maxIndexedFiles),
+      25,
+      5000,
       DEFAULT_CONFIG.maxIndexedFiles,
     );
-
-    const timeoutRaw = raw.get<number>('requestTimeoutMs', DEFAULT_CONFIG.requestTimeoutMs);
     const requestTimeoutMs = this.clampIntegerSafe(
-      timeoutRaw,
-      MIN_TIMEOUT_MS,
-      MAX_TIMEOUT_MS,
+      raw.get<number>('requestTimeoutMs', DEFAULT_CONFIG.requestTimeoutMs),
+      3000,
+      180000,
       DEFAULT_CONFIG.requestTimeoutMs,
     );
-
-    const temperatureRaw = raw.get<number>('temperature', DEFAULT_CONFIG.temperature);
-    const temperature = this.clampTemperature(temperatureRaw);
+    const verificationMaxIterations = this.clampIntegerSafe(
+      raw.get<number>('verificationMaxIterations', DEFAULT_CONFIG.verificationMaxIterations),
+      1,
+      5,
+      DEFAULT_CONFIG.verificationMaxIterations,
+    );
+    const verificationTimeoutMs = this.clampIntegerSafe(
+      raw.get<number>('verificationTimeoutMs', DEFAULT_CONFIG.verificationTimeoutMs),
+      3000,
+      180000,
+      DEFAULT_CONFIG.verificationTimeoutMs,
+    );
 
     const logLevelRaw = raw.get<string>('logLevel', DEFAULT_CONFIG.logLevel);
     const logLevel: LogLevel = this.isLogLevel(logLevelRaw) ? logLevelRaw : DEFAULT_CONFIG.logLevel;
@@ -188,30 +223,59 @@ export class ConfigService implements IConfigService {
     return {
       ollamaEndpoint,
       model,
+      fastModel,
+      embeddingModel,
+      numCtx,
+      keepAlive,
+      enableStreaming: raw.get<boolean>('enableStreaming', DEFAULT_CONFIG.enableStreaming),
+      enableResponseCache: raw.get<boolean>(
+        'enableResponseCache',
+        DEFAULT_CONFIG.enableResponseCache,
+      ),
       debounceMs,
-      enableAutoValidation,
-      enableStaticAnalysis,
-      enableWorkspaceIndexing,
+      enableAutoValidation: raw.get<boolean>(
+        'enableAutoValidation',
+        DEFAULT_CONFIG.enableAutoValidation,
+      ),
+      enableStaticAnalysis: raw.get<boolean>(
+        'enableStaticAnalysis',
+        DEFAULT_CONFIG.enableStaticAnalysis,
+      ),
+      enableWorkspaceIndexing: raw.get<boolean>(
+        'enableWorkspaceIndexing',
+        DEFAULT_CONFIG.enableWorkspaceIndexing,
+      ),
       maxIndexedFiles,
       requestTimeoutMs,
-      temperature,
+      enableVerificationLoop: raw.get<boolean>(
+        'enableVerificationLoop',
+        DEFAULT_CONFIG.enableVerificationLoop,
+      ),
+      verificationCommand: raw
+        .get<string>('verificationCommand', DEFAULT_CONFIG.verificationCommand)
+        .trim(),
+      verificationMaxIterations,
+      verificationTimeoutMs,
+      temperature: this.clampTemperature(
+        raw.get<number>('temperature', DEFAULT_CONFIG.temperature),
+      ),
       logLevel,
     };
   }
 
   /**
-   * Ensures the configured model identifier contains only safe characters.
+   * Ensures a model identifier contains only safe characters.
    *
    * @param candidate - Raw model tag string.
-   * @returns Sanitized model tag or default `codellama`.
+   * @param fallback - Fallback model tag when invalid.
+   * @returns Sanitized model tag.
    */
-  private validateModelName(candidate: string): string {
+  private validateModelName(candidate: string, fallback: string): string {
     if (candidate.length > 0 && MODEL_NAME_PATTERN.test(candidate)) {
       return candidate;
     }
-
-    this.logger.warn('Invalid validator.model configured; using default.', { candidate });
-    return DEFAULT_CONFIG.model;
+    this.logger.warn('Invalid model identifier configured; using fallback.', { candidate });
+    return fallback;
   }
 
   /**

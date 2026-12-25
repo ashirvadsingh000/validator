@@ -1,21 +1,37 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { IOllamaClient, OllamaHealthStatus } from '../ai-bridge/ollama-client';
-import { IPromptBuilder, PatchProposal } from '../ai-bridge/prompt-builder';
-import { IAstParser } from '../context/ast-parser';
-import { IDependencyMap } from '../context/dependency-map';
-import { IStaticAnalyzer } from '../context/static-analyzer';
-import type { ApiReference, ValidationIssue } from '../context/types';
-import { IPatchApplier } from '../patcher/apply-patch';
-import { DIFF_URI_SCHEME, IDiffGenerator } from '../patcher/diff-generator';
-import { IPatchValidator } from '../patcher/patch-validator';
-import { ReportPanel, ReportSnapshot } from '../ui/report-panel';
-import { IConfigService } from '../utils/config';
+import type { IOllamaClient, OllamaHealthStatus } from '../ai-bridge/ollama-client';
+import type { IPromptBuilder, PatchProposal } from '../ai-bridge/prompt-builder';
+import type { IResponseCache } from '../ai-bridge/response-cache';
+import type { IAstParser } from '../context/ast-parser';
+import type { IDependencyMap } from '../context/dependency-map';
+import type { IGraphAnalyzer } from '../context/graph-analyzer';
+import type { IHybridRag } from '../context/hybrid-rag';
+import type { IStaticAnalyzer } from '../context/static-analyzer';
+import type { ITaintAnalyzer } from '../context/taint-analyzer';
+import type { ISyntaxTreeEngine } from '../context/tree-sitter-adapter';
+import type {
+  ApiReference,
+  ArchitectureReport,
+  InferenceMetrics,
+  ParsedSymbol,
+  ValidationIssue,
+} from '../context/types';
+import type { ISarifExporter } from '../export/sarif-exporter';
+import type { IGitReviewer } from '../git/git-reviewer';
+import type { IPatchApplier } from '../patcher/apply-patch';
+import { DIFF_URI_SCHEME, type IDiffGenerator } from '../patcher/diff-generator';
+import type { IPatchValidator } from '../patcher/patch-validator';
+import type { ITransactionManager } from '../patcher/transaction-manager';
+import type { IVerificationRunner } from '../patcher/verification-loop';
+import type { ReportPanel, ReportSnapshot } from '../ui/report-panel';
+import type { IConfigService } from '../utils/config';
 import { ValidatorError, ValidatorErrorCode, toValidatorError } from '../utils/errors';
-import { ILogger } from '../utils/logger';
+import type { ILogger } from '../utils/logger';
 import { sanitizeAgainstRoots } from '../utils/path-security';
-import { FileChangeEvent, IFsListener } from '../watcher/fs-listener';
+import type { IPolicyLoader, WorkspacePolicy } from '../utils/policy-loader';
+import type { FileChangeEvent, IFsListener } from '../watcher/fs-listener';
 
 /**
  * Command identifier constants synchronized with `package.json`.
@@ -28,6 +44,9 @@ export const COMMAND_IDS = {
   checkOllamaStatus: 'validator.checkOllamaStatus',
   indexWorkspace: 'validator.indexWorkspace',
   showReport: 'validator.showReport',
+  reviewStagedDiff: 'validator.reviewStagedDiff',
+  exportSarif: 'validator.exportSarif',
+  installPreCommitHook: 'validator.installPreCommitHook',
   ignoreRuleOnLine: 'validator.ignoreRuleOnLine',
 } as const;
 
@@ -38,14 +57,24 @@ export interface ValidatorControllerDeps {
   readonly configService: IConfigService;
   readonly logger: ILogger;
   readonly fsListener: IFsListener;
+  readonly treeSitter: ISyntaxTreeEngine;
   readonly astParser: IAstParser;
   readonly dependencyMap: IDependencyMap;
+  readonly graphAnalyzer: IGraphAnalyzer;
+  readonly hybridRag: IHybridRag;
   readonly staticAnalyzer: IStaticAnalyzer;
+  readonly taintAnalyzer: ITaintAnalyzer;
+  readonly policyLoader: IPolicyLoader;
+  readonly sarifExporter: ISarifExporter;
+  readonly gitReviewer: IGitReviewer;
   readonly promptBuilder: IPromptBuilder;
+  readonly responseCache: IResponseCache;
   readonly ollamaClient: IOllamaClient;
   readonly patchValidator: IPatchValidator;
   readonly diffGenerator: IDiffGenerator;
   readonly patchApplier: IPatchApplier;
+  readonly transactionManager: ITransactionManager;
+  readonly verificationRunner: IVerificationRunner;
   readonly reportPanel: ReportPanel;
 }
 
@@ -53,9 +82,10 @@ const INDEX_GLOB = '**/*.{ts,tsx,js,jsx,mjs,cjs,py,go,rs,java,cs}';
 const INDEX_EXCLUDE = '**/{node_modules,.git,dist,out,.vscode-test,.validator-logs}/**';
 
 /**
- * Orchestrates VS Code commands, lightbulb CodeActions, inline CodeLens controls,
- * instant offline static/contract checks, local LLM inference with cancellation,
- * bounded workspace indexing, status bar state, and the local report dashboard.
+ * Orchestrates all VS Code commands, lightbulb quick-fixes, inline CodeLens controls,
+ * instant offline static/taint/contract/policy/architecture checks, hybrid local RAG,
+ * Git staged review, SARIF export, streaming cached LLM inference, atomic transactions,
+ * and closed-loop APR verification.
  */
 export class ValidatorController
   implements vscode.CodeActionProvider, vscode.CodeLensProvider, vscode.Disposable
@@ -65,10 +95,16 @@ export class ValidatorController
   private readonly statusBarItem: vscode.StatusBarItem;
   private readonly codeLensEmitter = new vscode.EventEmitter<void>();
   private readonly activeRequests = new Map<string, AbortController>();
-  private readonly staticIssuesByFile = new Map<string, readonly ValidationIssue[]>();
+  private readonly localIssuesByFile = new Map<string, readonly ValidationIssue[]>();
   private readonly aiIssuesByFile = new Map<string, readonly ValidationIssue[]>();
   private readonly disposables: vscode.Disposable[] = [];
   private lastHealth: OllamaHealthStatus;
+  private lastMetrics: InferenceMetrics | undefined;
+  private lastArchitecture: ArchitectureReport = {
+    circularCycles: [],
+    couplingHotspots: [],
+    deadExportCandidates: [],
+  };
   private indexingInProgress = false;
   private disposed = false;
 
@@ -120,6 +156,15 @@ export class ValidatorController
       onReindexWorkspace: () => {
         void this.handleIndexWorkspace(true);
       },
+      onReviewStaged: () => {
+        void this.handleReviewStagedDiff();
+      },
+      onExportSarif: () => {
+        void this.handleExportSarif();
+      },
+      onInstallHook: () => {
+        this.handleInstallPreCommitHook();
+      },
       onRefresh: () => {
         void this.handleCheckOllamaStatus(false).then(() => {
           this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
@@ -154,6 +199,13 @@ export class ValidatorController
         this.handleIndexWorkspace(true),
       ),
       vscode.commands.registerCommand(COMMAND_IDS.showReport, () => this.handleShowReport()),
+      vscode.commands.registerCommand(COMMAND_IDS.reviewStagedDiff, () =>
+        this.handleReviewStagedDiff(),
+      ),
+      vscode.commands.registerCommand(COMMAND_IDS.exportSarif, () => this.handleExportSarif()),
+      vscode.commands.registerCommand(COMMAND_IDS.installPreCommitHook, () =>
+        this.handleInstallPreCommitHook(),
+      ),
       vscode.commands.registerCommand(
         COMMAND_IDS.ignoreRuleOnLine,
         (uri?: vscode.Uri, line?: number, ruleId?: string) =>
@@ -173,6 +225,7 @@ export class ValidatorController
       }),
     );
 
+    void this.deps.treeSitter.initialize();
     void this.handleCheckOllamaStatus(false);
     if (this.deps.configService.getConfig().enableWorkspaceIndexing) {
       void this.handleIndexWorkspace(false);
@@ -182,13 +235,7 @@ export class ValidatorController
   }
 
   /**
-   * Supplies lightbulb quick-fixes: **"Generate Self-Healing Diff"** plus inline suppression
-   * (**"Suppress `<ruleId>` on this line"**) for static and contract rules.
-   *
-   * @param document - Document currently inspected by VS Code.
-   * @param _range - Active editor selection or diagnostic range.
-   * @param context - Code action context containing diagnostics at the cursor.
-   * @returns Quick-fix code actions when relevant.
+   * Supplies lightbulb quick-fixes: **"Generate Self-Healing Diff"** plus inline suppression.
    */
   public provideCodeActions(
     document: vscode.TextDocument,
@@ -205,7 +252,6 @@ export class ValidatorController
     }
 
     const actions: vscode.CodeAction[] = [];
-
     const healAction = new vscode.CodeAction(
       'Generate Self-Healing Diff',
       vscode.CodeActionKind.QuickFix,
@@ -243,9 +289,6 @@ export class ValidatorController
 
   /**
    * Renders inline Accept / Reject / View Diff CodeLenses at the top of files with staged patches.
-   *
-   * @param document - Document being rendered in VS Code.
-   * @returns CodeLens items when a patch is pending for this file.
    */
   public provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
     if (document.uri.scheme !== 'file') {
@@ -260,13 +303,19 @@ export class ValidatorController
 
     const topRange = new vscode.Range(0, 0, 0, 0);
     const { validation } = pending;
-    const summaryLabel = `${validation.confidenceScore}% confidence · ${validation.riskLevel.toUpperCase()} risk (+${validation.linesAdded}/-${validation.linesRemoved})`;
+    const aprTag =
+      validation.verificationStatus === 'verified'
+        ? ' · VERIFIED'
+        : validation.verificationStatus === 'failed'
+          ? ' · APR FAILED'
+          : '';
+    const summaryLabel = `${validation.confidenceScore}% · ${validation.riskLevel.toUpperCase()}${aprTag} (+${validation.linesAdded}/-${validation.linesRemoved})`;
 
     return [
       new vscode.CodeLens(topRange, {
         title: validation.isSafe
           ? `$(check) Accept Self-Healing Patch (${summaryLabel})`
-          : `$(warning) Blocked Patch — Review Warnings (${summaryLabel})`,
+          : `$(warning) Blocked Patch — Review (${summaryLabel})`,
         command: COMMAND_IDS.acceptPatch,
         arguments: [filePath],
       }),
@@ -284,7 +333,7 @@ export class ValidatorController
   }
 
   /**
-   * Aborts active LLM requests and disposes diagnostics, UI items, and listeners cleanly.
+   * Aborts active requests and disposes all listeners and cached state cleanly.
    */
   public dispose(): void {
     if (this.disposed) {
@@ -296,7 +345,7 @@ export class ValidatorController
       controller.abort();
     }
     this.activeRequests.clear();
-    this.staticIssuesByFile.clear();
+    this.localIssuesByFile.clear();
     this.aiIssuesByFile.clear();
 
     for (const disposable of this.disposables) {
@@ -311,10 +360,8 @@ export class ValidatorController
   }
 
   /**
-   * Handles debounced file changes by running instant static/contract checks first,
-   * then optionally triggering cancellable background local LLM inference.
-   *
-   * @param event - Debounced workspace file event.
+   * Handles debounced file changes by running instant local analyzers (static + taint +
+   * contract + policy + architecture) and optionally triggering background fast-model inference.
    */
   private async handleFileChange(event: FileChangeEvent): Promise<void> {
     if (this.disposed) {
@@ -326,8 +373,9 @@ export class ValidatorController
       this.abortInFlight(filePath);
       this.deps.astParser.removeSnapshot(filePath);
       this.deps.dependencyMap.removeFile(filePath);
+      this.deps.hybridRag.removeFile(filePath);
       this.deps.diffGenerator.clearPendingPatch(filePath);
-      this.staticIssuesByFile.delete(filePath);
+      this.localIssuesByFile.delete(filePath);
       this.aiIssuesByFile.delete(filePath);
       this.diagnostics.delete(event.uri);
       this.codeLensEmitter.fire();
@@ -349,9 +397,18 @@ export class ValidatorController
         languageId,
       );
       this.deps.dependencyMap.updateFile(snapshot, workspaceRoots);
+      this.deps.hybridRag.indexFile(snapshot);
+      this.refreshArchitecture();
 
-      // Run instant offline static + API contract checks before touching Ollama.
-      this.runStaticChecks(event.uri, resolvedPath, sourceText, languageId, snapshot.apiReferences);
+      this.runLocalChecks(
+        event.uri,
+        resolvedPath,
+        rootPath,
+        sourceText,
+        languageId,
+        snapshot.symbols,
+        snapshot.apiReferences,
+      );
 
       if (!this.deps.configService.getConfig().enableAutoValidation) {
         return;
@@ -360,7 +417,6 @@ export class ValidatorController
         return;
       }
 
-      // Supersede any stale inference currently running for the same file.
       this.abortInFlight(resolvedPath);
       await this.runInference(
         event.uri,
@@ -379,10 +435,8 @@ export class ValidatorController
   }
 
   /**
-   * Executes bounded background indexing across open workspace folders to populate
-   * cross-file import and backend↔frontend API contract maps immediately.
-   *
-   * @param interactive - When `true`, displays progress and summary notifications.
+   * Executes bounded background workspace indexing powering cross-file imports, API contracts,
+   * hybrid local RAG chunks, and Tarjan SCC architecture diagnostics.
    */
   private async handleIndexWorkspace(interactive: boolean): Promise<void> {
     if (this.indexingInProgress || this.disposed) {
@@ -417,16 +471,7 @@ export class ValidatorController
             languageId,
           );
           this.deps.dependencyMap.updateFile(snapshot, workspaceRoots);
-          if (this.deps.configService.getConfig().enableStaticAnalysis) {
-            this.staticIssuesByFile.set(
-              resolvedPath,
-              this.deps.staticAnalyzer.analyze(
-                sourceText,
-                languageId,
-                snapshot.apiReferences,
-              ),
-            );
-          }
+          this.deps.hybridRag.indexFile(snapshot);
           indexed += 1;
         } catch (error: unknown) {
           this.deps.logger.debug('Skipped file during workspace indexing.', {
@@ -436,9 +481,9 @@ export class ValidatorController
         }
       }
 
-      // Second pass refreshes contract mismatch diagnostics once all backend routes are indexed.
+      this.refreshArchitecture();
+
       if (this.deps.configService.getConfig().enableStaticAnalysis && !this.disposed) {
-        const providedRoutes = this.deps.dependencyMap.getProvidedRoutes();
         for (const uri of uris) {
           if (token?.isCancellationRequested) {
             break;
@@ -448,14 +493,16 @@ export class ValidatorController
           if (!snapshot) {
             continue;
           }
-          const issues = this.deps.staticAnalyzer.analyze(
+          const rootPath = workspaceRoots[0] ?? path.dirname(resolvedPath);
+          this.runLocalChecks(
+            uri,
+            resolvedPath,
+            rootPath,
             snapshot.sourceText,
             snapshot.languageId,
+            snapshot.symbols,
             snapshot.apiReferences,
-            providedRoutes,
           );
-          this.staticIssuesByFile.set(resolvedPath, issues);
-          this.publishMergedDiagnostics(uri, resolvedPath, snapshot.sourceText);
         }
       }
 
@@ -467,11 +514,12 @@ export class ValidatorController
         indexed,
         providedRoutes: stats.providedRoutes,
         importEdges: stats.importEdges,
+        circularCycles: this.lastArchitecture.circularCycles.length,
       });
 
       if (interactive) {
         vscode.window.showInformationMessage(
-          `Indexed ${stats.indexedFiles} file(s), ${stats.importEdges} import edge(s), and ${stats.providedRoutes} backend route(s).`,
+          `Indexed ${stats.indexedFiles} file(s), ${stats.importEdges} import edge(s), ${stats.providedRoutes} backend route(s), and ${this.lastArchitecture.circularCycles.length} cycle(s).`,
         );
       }
     };
@@ -481,7 +529,7 @@ export class ValidatorController
         await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: 'Local Validator: Indexing workspace dependencies...',
+            title: 'Local Validator: Indexing workspace...',
             cancellable: true,
           },
           (_progress, token) => execute(token),
@@ -497,9 +545,108 @@ export class ValidatorController
   }
 
   /**
+   * Reviews only files staged in Git (`git diff --cached`), surfacing security/taint/policy
+   * issues on the changed lines inside the Report Panel.
+   */
+  private async handleReviewStagedDiff(): Promise<void> {
+    const workspaceRoots = this.getWorkspaceRoots();
+    const rootPath = workspaceRoots[0];
+    if (!rootPath) {
+      vscode.window.showWarningMessage('Open a Git workspace folder to review staged changes.');
+      return;
+    }
+
+    try {
+      const staged = await this.deps.gitReviewer.getChangedFiles(rootPath, true);
+      if (staged.length === 0) {
+        vscode.window.showInformationMessage('No staged Git changes found to review.');
+        return;
+      }
+
+      let totalFindings = 0;
+      for (const file of staged) {
+        const uri = vscode.Uri.file(file.filePath);
+        const { sourceText, languageId } = this.readDocumentContent(uri, file.filePath);
+        const { snapshot } = this.deps.astParser.parseAndDiff(
+          file.filePath,
+          sourceText,
+          languageId,
+        );
+        this.deps.dependencyMap.updateFile(snapshot, workspaceRoots);
+        this.runLocalChecks(
+          uri,
+          file.filePath,
+          rootPath,
+          sourceText,
+          languageId,
+          snapshot.symbols,
+          snapshot.apiReferences,
+        );
+        const changedSet = new Set(file.changedLines);
+        const fileIssues = this.localIssuesByFile.get(file.filePath) ?? [];
+        totalFindings += fileIssues.filter((i) => changedSet.has(i.line)).length;
+      }
+
+      this.deps.reportPanel.show(this.buildReportSnapshot());
+      vscode.window.showInformationMessage(
+        `Reviewed ${staged.length} staged file(s): ${totalFindings} finding(s) on staged lines.`,
+      );
+    } catch (error: unknown) {
+      const err = toValidatorError(error, ValidatorErrorCode.FILE_IO_ERROR, 'Git staged review failed');
+      this.deps.logger.error('Git staged diff review failed.', err);
+      vscode.window.showErrorMessage(`Local Code Validator: ${err.message}`);
+    }
+  }
+
+  /**
+   * Exports all active findings locally to `<workspace>/validator-report.sarif`.
+   */
+  private async handleExportSarif(): Promise<void> {
+    const rootPath = this.getWorkspaceRoots()[0];
+    if (!rootPath) {
+      vscode.window.showWarningMessage('Open a workspace folder before exporting SARIF.');
+      return;
+    }
+
+    try {
+      const merged = this.buildReportSnapshot().issuesByFile;
+      const savedPath = this.deps.sarifExporter.exportToFile(
+        'validator-report.sarif',
+        rootPath,
+        merged,
+      );
+      this.deps.logger.info('Exported SARIF v2.1.0 report locally.', { savedPath });
+      vscode.window.showInformationMessage(`Exported SARIF v2.1.0 report to ${path.basename(savedPath)}.`);
+    } catch (error: unknown) {
+      const err = toValidatorError(error, ValidatorErrorCode.FILE_IO_ERROR, 'SARIF export failed');
+      this.deps.logger.error('SARIF export failed.', err);
+      vscode.window.showErrorMessage(`Local Code Validator: ${err.message}`);
+    }
+  }
+
+  /**
+   * Installs an opt-in local `.git/hooks/pre-commit` security gate without overwriting existing hooks.
+   */
+  private handleInstallPreCommitHook(): void {
+    const rootPath = this.getWorkspaceRoots()[0];
+    if (!rootPath) {
+      vscode.window.showWarningMessage('Open a Git workspace folder before installing a hook.');
+      return;
+    }
+
+    try {
+      const hookPath = this.deps.gitReviewer.installPreCommitHook(rootPath);
+      this.deps.logger.info('Installed opt-in local pre-commit hook.', { hookPath });
+      vscode.window.showInformationMessage('Installed local pre-commit security hook (.git/hooks/pre-commit).');
+    } catch (error: unknown) {
+      const err = toValidatorError(error, ValidatorErrorCode.PATCH_APPLY_ERROR, 'Hook install failed');
+      this.deps.logger.warn('Pre-commit hook installation skipped.', { detail: err.message });
+      vscode.window.showWarningMessage(`Local Code Validator: ${err.message}`);
+    }
+  }
+
+  /**
    * Executes manual validation for the active editor.
-   *
-   * @param openDiffAutomatically - When `true`, opens a side-by-side diff if a patch is proposed.
    */
   private async handleValidateCommand(openDiffAutomatically: boolean): Promise<void> {
     const uri = this.resolveTargetUri();
@@ -507,15 +654,16 @@ export class ValidatorController
       vscode.window.showWarningMessage('Open a workspace source file to validate.');
       return;
     }
-
-    const mode = openDiffAutomatically ? 'patch' : 'validate';
-    await this.validateAndOptionallyPatch(uri, mode, openDiffAutomatically, true);
+    await this.validateAndOptionallyPatch(
+      uri,
+      openDiffAutomatically ? 'patch' : 'validate',
+      openDiffAutomatically,
+      true,
+    );
   }
 
   /**
    * Executes **"Generate Self-Healing Diff"** on either the supplied URI or active editor.
-   *
-   * @param explicitUri - Optional URI passed from a lightbulb CodeAction or report panel.
    */
   private async handleGenerateDiffCommand(explicitUri?: vscode.Uri): Promise<void> {
     const uri = explicitUri ?? this.resolveTargetUri();
@@ -523,7 +671,6 @@ export class ValidatorController
       vscode.window.showWarningMessage('Open a workspace source file to generate a diff.');
       return;
     }
-
     await this.validateAndOptionallyPatch(uri, 'patch', true, true);
   }
 
@@ -535,12 +682,7 @@ export class ValidatorController
   }
 
   /**
-   * Inserts an inline `validator-ignore: <ruleId>` suppression comment above the flagged line
-   * and immediately re-runs local static analysis so diagnostics update instantaneously.
-   *
-   * @param uri - Target document URI.
-   * @param zeroBasedLine - Line index where the diagnostic appeared.
-   * @param ruleId - Rule identifier to suppress.
+   * Inserts an inline `validator-ignore: <ruleId>` suppression comment above the flagged line.
    */
   private async handleIgnoreRuleOnLine(
     uri?: vscode.Uri,
@@ -564,26 +706,30 @@ export class ValidatorController
       await vscode.workspace.applyEdit(edit);
 
       const resolvedPath = path.resolve(uri.fsPath);
+      const rootPath = this.getWorkspaceRoots()[0] ?? path.dirname(resolvedPath);
       const updatedText = document.getText();
       const { snapshot } = this.deps.astParser.parseAndDiff(
         resolvedPath,
         updatedText,
         document.languageId,
       );
-      this.runStaticChecks(uri, resolvedPath, updatedText, document.languageId, snapshot.apiReferences);
+      this.runLocalChecks(
+        uri,
+        resolvedPath,
+        rootPath,
+        updatedText,
+        document.languageId,
+        snapshot.symbols,
+        snapshot.apiReferences,
+      );
     } catch (error: unknown) {
       this.deps.logger.error('Failed to insert validator-ignore comment.', error);
     }
   }
 
   /**
-   * Parses the target file, runs offline static checks, queries local Ollama with cancellation,
-   * validates the proposed patch safety, and opens the side-by-side diff preview.
-   *
-   * @param uri - File URI to analyze.
-   * @param mode - Prompt mode (`validate` or `patch`).
-   * @param openDiff - Whether to open the side-by-side diff view when a patch is returned.
-   * @param interactive - Whether to show cancellable progress and toast notifications.
+   * Runs local checks, invokes streaming/cached inference, optionally executes the closed-loop
+   * APR verification runner, validates safety, and opens the side-by-side diff editor.
    */
   private async validateAndOptionallyPatch(
     uri: vscode.Uri,
@@ -608,39 +754,102 @@ export class ValidatorController
         languageId,
       );
       this.deps.dependencyMap.updateFile(snapshot, workspaceRoots);
-      this.runStaticChecks(uri, resolvedPath, sourceText, languageId, snapshot.apiReferences);
+      this.deps.hybridRag.indexFile(snapshot);
+      this.runLocalChecks(
+        uri,
+        resolvedPath,
+        rootPath,
+        sourceText,
+        languageId,
+        snapshot.symbols,
+        snapshot.apiReferences,
+      );
 
       const runner = async (token?: vscode.CancellationToken): Promise<void> => {
         this.abortInFlight(resolvedPath);
-        const proposal = await this.runInference(
-          uri,
-          resolvedPath,
-          rootPath,
-          sourceText,
-          languageId,
-          mode,
-          interactive,
-          token,
-        );
-        if (!proposal) {
+        const cfg = this.deps.configService.getConfig();
+        let verificationFeedback: string | undefined;
+        let finalProposal: PatchProposal | undefined;
+        let verificationStatus: 'skipped' | 'verified' | 'failed' = 'skipped';
+        let verificationSummary: string | undefined;
+
+        const maxRounds =
+          mode === 'patch' && cfg.enableVerificationLoop && cfg.verificationCommand.length > 0
+            ? cfg.verificationMaxIterations
+            : 1;
+
+        for (let round = 0; round < maxRounds; round += 1) {
+          const proposal = await this.runInference(
+            uri,
+            resolvedPath,
+            rootPath,
+            sourceText,
+            languageId,
+            mode,
+            interactive,
+            token,
+            verificationFeedback,
+          );
+          if (!proposal) {
+            return;
+          }
+          finalProposal = proposal;
+
+          if (
+            !proposal.hasChanges ||
+            !cfg.enableVerificationLoop ||
+            cfg.verificationCommand.length === 0 ||
+            mode !== 'patch'
+          ) {
+            break;
+          }
+
+          const check = await this.deps.verificationRunner.verifyCandidate(
+            rootPath,
+            resolvedPath,
+            proposal.patchedCode,
+            cfg.verificationCommand,
+            cfg.verificationTimeoutMs,
+          );
+          verificationStatus = check.status;
+          verificationSummary = check.output.slice(0, 300);
+
+          if (check.status === 'verified') {
+            break;
+          }
+          verificationFeedback = check.output;
+        }
+
+        if (!finalProposal) {
           return;
         }
 
-        if (proposal.hasChanges && (openDiff || interactive)) {
-          const validation = this.deps.patchValidator.validate(
+        if (finalProposal.hasChanges && (openDiff || interactive)) {
+          const baseValidation = this.deps.patchValidator.validate(
             sourceText,
-            proposal.patchedCode,
+            finalProposal.patchedCode,
             languageId,
           );
-          await this.deps.diffGenerator.showSideBySideDiff(uri, sourceText, proposal, validation);
+          const validation = {
+            ...baseValidation,
+            verificationStatus,
+            verificationSummary,
+          };
+
+          await this.deps.diffGenerator.showSideBySideDiff(
+            uri,
+            sourceText,
+            finalProposal,
+            validation,
+          );
           this.codeLensEmitter.fire();
           this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
 
           if (interactive) {
             const safetyNote = validation.isSafe
-              ? `${validation.confidenceScore}% confidence (${validation.riskLevel.toUpperCase()} risk)`
+              ? `${validation.confidenceScore}% confidence (${validation.riskLevel.toUpperCase()})`
               : `BLOCKED: ${validation.blockingErrors[0] ?? 'Safety check failed'}`;
-            const message = `Self-healing patch ready [${safetyNote}]: ${proposal.summary}`;
+            const message = `Self-healing patch ready [${safetyNote}]: ${finalProposal.summary}`;
             const buttons = validation.isSafe
               ? ['Accept Patch', 'Reject Patch']
               : ['Review in Report', 'Reject Patch'];
@@ -658,11 +867,11 @@ export class ValidatorController
           }
         } else if (interactive) {
           const totalFindings =
-            (this.staticIssuesByFile.get(resolvedPath)?.length ?? 0) + proposal.issues.length;
+            (this.localIssuesByFile.get(resolvedPath)?.length ?? 0) + finalProposal.issues.length;
           vscode.window.showInformationMessage(
             totalFindings === 0
               ? `No issues detected in ${path.basename(resolvedPath)}.`
-              : `${totalFindings} issue(s) noted: ${proposal.summary}`,
+              : `${totalFindings} issue(s) noted: ${finalProposal.summary}`,
           );
         }
       };
@@ -687,7 +896,6 @@ export class ValidatorController
         { file: path.basename(uri.fsPath) },
       );
       if (validatorError.context['cancelled'] === true) {
-        this.deps.logger.info('Validation cancelled.', { file: path.basename(uri.fsPath) });
         return;
       }
       this.deps.logger.error('Validation command failed.', validatorError);
@@ -698,51 +906,57 @@ export class ValidatorController
   }
 
   /**
-   * Executes offline static and cross-file contract analysis and refreshes diagnostics immediately.
-   *
-   * @param uri - Document URI.
-   * @param resolvedPath - Canonical file path.
-   * @param sourceText - Current source content.
-   * @param languageId - Language identifier.
-   * @param apiReferences - API references extracted for this file.
+   * Executes all zero-latency local analyzers (static + taint + contract + architecture + policy).
    */
-  private runStaticChecks(
+  private runLocalChecks(
     uri: vscode.Uri,
     resolvedPath: string,
+    rootPath: string,
     sourceText: string,
     languageId: string,
+    symbols: readonly ParsedSymbol[],
     apiReferences: readonly ApiReference[],
   ): void {
     if (!this.deps.configService.getConfig().enableStaticAnalysis) {
-      this.staticIssuesByFile.delete(resolvedPath);
+      this.localIssuesByFile.delete(resolvedPath);
       this.publishMergedDiagnostics(uri, resolvedPath, sourceText);
       return;
     }
 
+    const policy: WorkspacePolicy = this.deps.policyLoader.load(rootPath);
     const staticIssues = this.deps.staticAnalyzer.analyze(
       sourceText,
       languageId,
       apiReferences,
       this.deps.dependencyMap.getProvidedRoutes(),
     );
-    this.staticIssuesByFile.set(resolvedPath, staticIssues);
+    const taintIssues = this.deps.taintAnalyzer.analyze(sourceText, languageId, symbols);
+    const archIssues = this.deps.graphAnalyzer.toIssuesForFile(resolvedPath, this.lastArchitecture);
+    const customIssues = this.deps.policyLoader.runCustomRules(sourceText, languageId, policy);
+
+    const combined = this.deps.policyLoader.applyToIssues(
+      [...staticIssues, ...taintIssues, ...archIssues, ...customIssues],
+      policy,
+    );
+
+    this.localIssuesByFile.set(resolvedPath, combined);
     this.publishMergedDiagnostics(uri, resolvedPath, sourceText);
     this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
   }
 
   /**
-   * Coordinates AST context assembly, prompt generation (seeded with pre-detected static issues),
-   * cancellable local Ollama inference, and merged diagnostic updates.
-   *
-   * @param uri - File URI.
-   * @param resolvedPath - Sanitized absolute path.
-   * @param rootPath - Owning workspace root.
-   * @param sourceText - Current text content.
-   * @param languageId - Language identifier.
-   * @param mode - Prompt mode (`validate` or `patch`).
-   * @param throwOnError - Whether to rethrow inference errors for interactive callers.
-   * @param token - Optional VS Code cancellation token.
-   * @returns Parsed {@link PatchProposal} or `undefined` if cancelled/failed in background mode.
+   * Recomputes Tarjan SCC cycles, coupling hotspots, and dead-export candidates.
+   */
+  private refreshArchitecture(): void {
+    this.lastArchitecture = this.deps.graphAnalyzer.analyze(
+      this.deps.dependencyMap.getForwardGraph(),
+      this.deps.astParser.getAllSnapshots(),
+    );
+  }
+
+  /**
+   * Coordinates hybrid RAG lookup, content-addressed cache lookup, dual-model routed streaming
+   * Ollama inference, and diagnostic publishing.
    */
   private async runInference(
     uri: vscode.Uri,
@@ -753,15 +967,16 @@ export class ValidatorController
     mode: 'validate' | 'patch',
     throwOnError: boolean,
     token?: vscode.CancellationToken,
+    verificationFeedback?: string,
   ): Promise<PatchProposal | undefined> {
     const controller = new AbortController();
     this.activeRequests.set(resolvedPath, controller);
+    const cancelSub = token?.onCancellationRequested(() => controller.abort());
+    const cfg = this.deps.configService.getConfig();
+    const role: 'fast' | 'patch' = mode === 'validate' ? 'fast' : 'patch';
+    const selectedModel = role === 'fast' ? cfg.fastModel || cfg.model : cfg.model;
 
-    const cancelSub = token?.onCancellationRequested(() => {
-      controller.abort();
-    });
-
-    this.statusBarItem.text = '$(sync~spin) Validator: Checking...';
+    this.statusBarItem.text = `$(sync~spin) Validator: ${selectedModel}...`;
 
     try {
       const { snapshot, changeSummary } = this.deps.astParser.parseAndDiff(
@@ -770,21 +985,68 @@ export class ValidatorController
         languageId,
       );
       this.deps.dependencyMap.updateFile(snapshot, this.getWorkspaceRoots());
-      const relatedFiles = this.deps.dependencyMap.getRelatedContext(resolvedPath);
-      const knownIssues = this.staticIssuesByFile.get(resolvedPath) ?? [];
+      const graphRelated = this.deps.dependencyMap.getRelatedContext(resolvedPath, 5);
+      const ragRelated = this.deps.hybridRag.search(
+        `${changeSummary.unifiedDiff}\n${snapshot.symbols.map((s) => s.name).join(' ')}`,
+        resolvedPath,
+        3,
+      );
+      const relatedFiles = [...graphRelated, ...ragRelated];
+      const knownIssues = this.localIssuesByFile.get(resolvedPath) ?? [];
 
-      const prompt = this.deps.promptBuilder.buildPatchPrompt({
-        filePath: resolvedPath,
-        workspaceRoot: rootPath,
-        languageId,
-        sourceText,
-        changeSummary,
-        relatedFiles,
-        knownIssues,
+      const cacheKey = this.deps.responseCache.computeKey([
+        snapshot.contentHash,
+        relatedFiles.map((r) => r.filePath).join(','),
+        selectedModel,
         mode,
-      });
+        verificationFeedback ?? '',
+      ]);
 
-      const rawResponse = await this.deps.ollamaClient.generate(prompt, controller.signal);
+      let rawResponse: string | undefined;
+      if (cfg.enableResponseCache && !verificationFeedback) {
+        rawResponse = this.deps.responseCache.get(cacheKey);
+        if (rawResponse !== undefined) {
+          this.lastMetrics = {
+            ttftMs: 0,
+            totalMs: 0,
+            chunksReceived: 1,
+            throughputPerSec: 0,
+            cacheHit: true,
+            model: selectedModel,
+          };
+        }
+      }
+
+      if (rawResponse === undefined) {
+        const prompt = this.deps.promptBuilder.buildPatchPrompt({
+          filePath: resolvedPath,
+          workspaceRoot: rootPath,
+          languageId,
+          sourceText,
+          changeSummary,
+          relatedFiles,
+          knownIssues,
+          verificationFeedback,
+          numCtx: cfg.numCtx,
+          mode,
+        });
+
+        rawResponse = await this.deps.ollamaClient.generate(prompt, {
+          role,
+          signal: controller.signal,
+          onToken: (_partial, metrics) => {
+            this.statusBarItem.text = `$(sync~spin) ${metrics.throughputPerSec} ch/s · ${selectedModel}`;
+          },
+          onMetrics: (metrics) => {
+            this.lastMetrics = metrics;
+          },
+        });
+
+        if (cfg.enableResponseCache && !controller.signal.aborted && !verificationFeedback) {
+          this.deps.responseCache.set(cacheKey, rawResponse);
+        }
+      }
+
       if (controller.signal.aborted) {
         return undefined;
       }
@@ -794,14 +1056,14 @@ export class ValidatorController
       this.publishMergedDiagnostics(uri, resolvedPath, sourceText);
       this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
 
-      this.statusBarItem.text = `$(shield) Validator: ${this.deps.configService.getConfig().model}`;
+      this.statusBarItem.text = `$(shield) Validator: ${cfg.model}`;
       return proposal;
     } catch (error: unknown) {
       if (controller.signal.aborted) {
         this.statusBarItem.text = '$(shield) Validator: Local';
         return undefined;
       }
-      this.statusBarItem.text = '$(warning) Validator: Ollama Offline';
+      this.statusBarItem.text = '$(shield) Validator: Static Only';
       if (throwOnError) {
         throw error;
       }
@@ -820,8 +1082,6 @@ export class ValidatorController
 
   /**
    * Handles the **Accept Patch** command for an explicit path or the active file/diff editor.
-   *
-   * @param explicitPath - Optional path passed from CodeLens or report panel.
    */
   private async handleAcceptPatch(explicitPath?: string): Promise<void> {
     const targetPath = explicitPath ? path.resolve(explicitPath) : this.resolvePendingTargetPath();
@@ -833,9 +1093,7 @@ export class ValidatorController
   }
 
   /**
-   * Commits a staged patch after confirming safety checks (prompting explicitly if blocked).
-   *
-   * @param filePath - Canonical target path.
+   * Commits a staged patch using {@link TransactionManager} for safety and rollback guarantees.
    */
   private async acceptPatchForPath(filePath: string): Promise<void> {
     const pending = this.deps.diffGenerator.getPendingPatch(filePath);
@@ -859,10 +1117,18 @@ export class ValidatorController
     }
 
     try {
-      await this.deps.patchApplier.applyPatch(pending, this.getWorkspaceRoots());
+      await this.deps.transactionManager.commitTransaction(
+        {
+          id: `tx-${Date.now()}`,
+          summary: pending.proposal.summary,
+          patches: [pending],
+          createdAt: new Date().toISOString(),
+        },
+        this.getWorkspaceRoots(),
+      );
       this.deps.diffGenerator.clearPendingPatch(filePath);
       this.aiIssuesByFile.delete(filePath);
-      this.staticIssuesByFile.delete(filePath);
+      this.localIssuesByFile.delete(filePath);
       this.diagnostics.delete(vscode.Uri.file(filePath));
       this.codeLensEmitter.fire();
       this.deps.reportPanel.updateIfOpen(this.buildReportSnapshot());
@@ -882,9 +1148,7 @@ export class ValidatorController
   }
 
   /**
-   * Handles the **Reject Patch** command for an explicit path or the active file/diff editor.
-   *
-   * @param explicitPath - Optional path passed from CodeLens or report panel.
+   * Handles the **Reject Patch** command.
    */
   private handleRejectPatch(explicitPath?: string): void {
     const targetPath = explicitPath ? path.resolve(explicitPath) : this.resolvePendingTargetPath();
@@ -896,9 +1160,7 @@ export class ValidatorController
   }
 
   /**
-   * Discards a staged patch proposal without modifying the file on disk.
-   *
-   * @param filePath - Canonical target path.
+   * Discards a staged patch proposal without modifying disk.
    */
   private rejectPatchForPath(filePath: string): void {
     this.deps.diffGenerator.clearPendingPatch(filePath);
@@ -911,8 +1173,6 @@ export class ValidatorController
 
   /**
    * Reopens the side-by-side diff editor for an existing pending patch.
-   *
-   * @param filePath - Canonical target path.
    */
   private async reopenPendingDiff(filePath: string): Promise<void> {
     const pending = this.deps.diffGenerator.getPendingPatch(filePath);
@@ -921,16 +1181,17 @@ export class ValidatorController
     }
     const baseName = path.basename(filePath);
     const title = `Self-Healing Diff: ${baseName} (+${pending.validation.linesAdded}/-${pending.validation.linesRemoved} · ${pending.validation.confidenceScore}% · ${pending.validation.riskLevel.toUpperCase()})`;
-    await vscode.commands.executeCommand('vscode.diff', vscode.Uri.file(filePath), pending.virtualUri, title, {
-      preview: true,
-    });
+    await vscode.commands.executeCommand(
+      'vscode.diff',
+      vscode.Uri.file(filePath),
+      pending.virtualUri,
+      title,
+      { preview: true },
+    );
   }
 
   /**
    * Opens a workspace file and positions the cursor at the specified 1-indexed line.
-   *
-   * @param filePath - Canonical target path.
-   * @param oneBasedLine - 1-indexed line number to reveal.
    */
   private async openFileAtLine(filePath: string, oneBasedLine: number): Promise<void> {
     const workspaceRoots = this.getWorkspaceRoots();
@@ -952,8 +1213,6 @@ export class ValidatorController
 
   /**
    * Queries local Ollama `/api/tags` and updates the status bar indicator.
-   *
-   * @param showToast - When `true`, displays an explicit user notification.
    */
   private async handleCheckOllamaStatus(showToast: boolean): Promise<void> {
     const status = await this.deps.ollamaClient.checkHealth();
@@ -983,20 +1242,16 @@ export class ValidatorController
     }
 
     this.statusBarItem.text = '$(shield) Validator: Static Only';
-    this.statusBarItem.tooltip = `Ollama offline at ${status.endpoint}. Instant local static & contract checks remain active.`;
+    this.statusBarItem.tooltip = `Ollama offline at ${status.endpoint}. Instant local static, taint & contract checks remain active.`;
     if (showToast) {
       vscode.window.showWarningMessage(
-        `Local Ollama server is unreachable at ${status.endpoint}. Instant static/contract checks remain active.`,
+        `Local Ollama server is unreachable at ${status.endpoint}. Instant local analyzers remain active.`,
       );
     }
   }
 
   /**
-   * Combines offline static/contract issues with AI findings and publishes VS Code diagnostics.
-   *
-   * @param uri - Document URI.
-   * @param resolvedPath - Canonical path.
-   * @param sourceText - Current file text used to clamp line indices.
+   * Combines local and AI findings and publishes VS Code diagnostics.
    */
   private publishMergedDiagnostics(
     uri: vscode.Uri,
@@ -1004,7 +1259,7 @@ export class ValidatorController
     sourceText: string,
   ): void {
     const merged = [
-      ...(this.staticIssuesByFile.get(resolvedPath) ?? []),
+      ...(this.localIssuesByFile.get(resolvedPath) ?? []),
       ...(this.aiIssuesByFile.get(resolvedPath) ?? []),
     ];
     const lineCount = Math.max(1, sourceText.split(/\r?\n/).length);
@@ -1032,19 +1287,17 @@ export class ValidatorController
 
   /**
    * Builds a fresh snapshot consumed by {@link ReportPanel}.
-   *
-   * @returns Immutable {@link ReportSnapshot}.
    */
   private buildReportSnapshot(): ReportSnapshot {
     const mergedByFile = new Map<string, ValidationIssue[]>();
     const allFiles = new Set<string>([
-      ...this.staticIssuesByFile.keys(),
+      ...this.localIssuesByFile.keys(),
       ...this.aiIssuesByFile.keys(),
     ]);
 
     for (const filePath of allFiles) {
       mergedByFile.set(filePath, [
-        ...(this.staticIssuesByFile.get(filePath) ?? []),
+        ...(this.localIssuesByFile.get(filePath) ?? []),
         ...(this.aiIssuesByFile.get(filePath) ?? []),
       ]);
     }
@@ -1054,18 +1307,22 @@ export class ValidatorController
       .map((p) => this.deps.diffGenerator.getPendingPatch(p))
       .filter((patch): patch is NonNullable<typeof patch> => patch !== undefined);
 
+    const baseStats = this.deps.dependencyMap.getStats();
+
     return {
       health: this.lastHealth,
-      stats: this.deps.dependencyMap.getStats(),
+      stats: { ...baseStats, circularCycles: this.lastArchitecture.circularCycles.length },
+      architecture: this.lastArchitecture,
+      cacheStats: this.deps.responseCache.getStats(),
+      lastMetrics: this.lastMetrics,
+      parserEngine: this.deps.treeSitter.engineName,
       issuesByFile: mergedByFile,
       pendingPatches,
     };
   }
 
   /**
-   * Aborts an in-flight Ollama request for the specified file if one is active.
-   *
-   * @param filePath - Canonical file path.
+   * Aborts an in-flight Ollama request for the specified file if active.
    */
   private abortInFlight(filePath: string): void {
     const existing = this.activeRequests.get(filePath);
@@ -1077,10 +1334,6 @@ export class ValidatorController
 
   /**
    * Reads file contents from an open VS Code document buffer if available, or safely from disk.
-   *
-   * @param uri - Resource URI.
-   * @param resolvedPath - Sanitized absolute path.
-   * @returns File contents and language identifier.
    */
   private readDocumentContent(
     uri: vscode.Uri,
@@ -1109,9 +1362,6 @@ export class ValidatorController
 
   /**
    * Infers a VS Code language ID from a file extension for closed workspace files.
-   *
-   * @param filePath - Path whose extension is inspected.
-   * @returns Language identifier string.
    */
   private inferLanguageId(filePath: string): string {
     switch (path.extname(filePath).toLowerCase()) {
@@ -1143,10 +1393,7 @@ export class ValidatorController
   }
 
   /**
-   * Resolves the real workspace file URI corresponding to the active editor, including
-   * when focus is currently on the right-hand virtual diff tab (`validator-diff:`).
-   *
-   * @returns Workspace file URI or `undefined`.
+   * Resolves the real workspace file URI corresponding to the active editor.
    */
   private resolveTargetUri(): vscode.Uri | undefined {
     const activeUri = vscode.window.activeTextEditor?.document.uri;
@@ -1162,7 +1409,6 @@ export class ValidatorController
       const params = new URLSearchParams(activeUri.query);
       const target = params.get('target');
       if (target) {
-        // URLSearchParams already percent-decodes once; avoid double-decoding literal `%` characters.
         return vscode.Uri.file(target);
       }
     }
@@ -1172,9 +1418,6 @@ export class ValidatorController
 
   /**
    * Determines which pending patch path should be acted on by Accept/Reject commands.
-   * Falls back to the sole pending patch when only one patch is staged across the workspace.
-   *
-   * @returns Canonical path with a staged patch, or `undefined`.
    */
   private resolvePendingTargetPath(): string | undefined {
     const activeUri = this.resolveTargetUri();
@@ -1191,8 +1434,6 @@ export class ValidatorController
 
   /**
    * Returns absolute filesystem paths for all currently open workspace folders.
-   *
-   * @returns Array of workspace root directory paths.
    */
   private getWorkspaceRoots(): string[] {
     return (vscode.workspace.workspaceFolders ?? []).map((folder) =>

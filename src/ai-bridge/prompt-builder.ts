@@ -1,5 +1,11 @@
 import * as path from 'path';
-import type { AstChangeSummary, DependentFileContext, ValidationIssue } from '../context/types';
+import type {
+  AstChangeSummary,
+  DependentFileContext,
+  PatchHunk,
+  ValidationIssue,
+} from '../context/types';
+import { HunkApplier } from '../patcher/hunk-applier';
 import { ValidatorError, ValidatorErrorCode } from '../utils/errors';
 
 /**
@@ -16,11 +22,15 @@ export interface PatchRequest {
   readonly sourceText: string;
   /** Symbol delta and unified diff computed by {@link AstParser}. */
   readonly changeSummary: AstChangeSummary;
-  /** Related cross-file contracts retrieved from {@link DependencyMap}. */
+  /** Related cross-file contracts retrieved from {@link DependencyMap} / hybrid RAG. */
   readonly relatedFiles: readonly DependentFileContext[];
-  /** Findings already discovered locally by static/contract analyzers to guide patching. */
+  /** Findings already discovered locally by static/taint/contract analyzers. */
   readonly knownIssues?: readonly ValidationIssue[];
-  /** Hint controlling whether the model focuses on quick issue detection or full patch synthesis. */
+  /** Optional compiler/test feedback fed back during closed-loop APR retries. */
+  readonly verificationFeedback?: string;
+  /** Optional context window token budget (defaults to `8192`). */
+  readonly numCtx?: number;
+  /** Hint controlling whether the model focuses on quick detection or surgical patch synthesis. */
   readonly mode: 'validate' | 'patch';
 }
 
@@ -42,10 +52,14 @@ export interface PatchProposal {
   readonly summary: string;
   /** Detected logic, security, or cross-file contract issues. */
   readonly issues: readonly ValidationIssue[];
-  /** Complete patched replacement text for the target file (empty string if no changes needed). */
+  /** Surgical search/replace hunks returned by the model. */
+  readonly hunks: readonly PatchHunk[];
+  /** Complete patched replacement text (synthesized from hunks or full-file fallback). */
   readonly patchedCode: string;
   /** Whether the proposal modifies the original source text. */
   readonly hasChanges: boolean;
+  /** Non-fatal warnings if one or more surgical hunks could not match. */
+  readonly hunkConflicts?: readonly string[];
 }
 
 /**
@@ -53,7 +67,8 @@ export interface PatchProposal {
  */
 export interface IPromptBuilder {
   /**
-   * Builds a compact system and user prompt suitable for local coding models.
+   * Builds a compact system and user prompt budgeted to 30% diff/rules, 50% AST/RAG context,
+   * and 20% reserved output headroom.
    *
    * @param request - File text, AST delta, and dependency context.
    * @returns Structured {@link BuiltPrompt}.
@@ -61,38 +76,41 @@ export interface IPromptBuilder {
   buildPatchPrompt(request: PatchRequest): BuiltPrompt;
 
   /**
-   * Parses and strictly validates the raw JSON text emitted by the local LLM.
+   * Parses and strictly validates the raw JSON text emitted by the local LLM, preferring
+   * surgical search/replace hunks over full-file rewrites when available.
    *
    * @param rawResponse - Raw string returned in Ollama's `response` field.
-   * @param originalCode - Original file text used to determine whether the patch makes changes.
+   * @param originalCode - Original file text used to apply hunks and verify actual changes.
    * @returns Validated {@link PatchProposal}.
    * @throws {ValidatorError} With code `INVALID_MODEL_RESPONSE` if JSON or schema is invalid.
    */
   parsePatchProposal(rawResponse: string, originalCode: string): PatchProposal;
 }
 
-/**
- * Character budget caps keeping prompts responsive on consumer CPU/GPU hardware.
- */
-const MAX_SOURCE_CHARS = 18000;
-const MAX_DIFF_CHARS = 4000;
-
 const SYSTEM_PROMPT = [
-  'You are a strict local-first code validator and self-healing patch engine.',
-  'Analyze the target file for logic flaws, security vulnerabilities (injection, traversal, unhandled errors), and cross-file contract mismatches.',
+  'You are a strict local-first code validator and surgical self-healing engine.',
+  'Analyze the target file for logic flaws, taint/security vulnerabilities, and cross-file contract mismatches.',
+  'Prefer minimal targeted edits in "hunks" (exact search/replace snippets with startLine) instead of rewriting the entire file.',
   'Do NOT invent missing imports or external cloud APIs. Preserve existing style and comments.',
-  'Respond ONLY with a single valid JSON object matching this exact schema:',
-  '{"summary":"string","issues":[{"severity":"error|warning|info","line":1,"category":"string","message":"string"}],"patchedCode":"full corrected file contents or empty string when no fix is needed"}',
+  'Respond ONLY with a single valid JSON object matching:',
+  '{"summary":"string","issues":[{"severity":"error|warning|info","line":1,"category":"string","message":"string"}],"hunks":[{"search":"exact snippet","replace":"fixed snippet","startLine":1}],"patchedCode":""}',
 ].join('\n');
 
 /**
- * Builds compressed contextual prompts and validates structured JSON patch responses.
+ * Builds token-budgeted contextual prompts and parses surgical JSON patch responses.
  */
 export class PromptBuilder implements IPromptBuilder {
+  private readonly hunkApplier = new HunkApplier();
+
   /**
    * {@inheritDoc IPromptBuilder.buildPatchPrompt}
    */
   public buildPatchPrompt(request: PatchRequest): BuiltPrompt {
+    // Allocate 30% instructions/diff, 50% AST+RAG source context, leaving 20% for output (~3.6 chars/token).
+    const totalCharsBudget = Math.max(6000, Math.floor((request.numCtx ?? 8192) * 3.6));
+    const maxDiffChars = Math.floor(totalCharsBudget * 0.22);
+    const maxContextChars = Math.floor(totalCharsBudget * 0.5);
+
     const displayPath = request.workspaceRoot
       ? path.relative(request.workspaceRoot, request.filePath)
       : path.basename(request.filePath);
@@ -101,14 +119,16 @@ export class PromptBuilder implements IPromptBuilder {
     const dependenciesSection = this.formatDependencies(
       request.relatedFiles,
       request.workspaceRoot,
+      Math.floor(maxContextChars * 0.35),
     );
-    const diffSection = this.truncate(request.changeSummary.unifiedDiff, MAX_DIFF_CHARS);
-    const sourceSection = this.truncate(request.sourceText, MAX_SOURCE_CHARS);
+    const diffSection = this.truncate(request.changeSummary.unifiedDiff, maxDiffChars);
+    const sourceBudget = Math.max(3000, Math.floor(maxContextChars * 0.65));
+    const sourceSection = this.truncate(request.sourceText, sourceBudget);
 
     const taskInstruction =
       request.mode === 'patch'
-        ? 'Identify all defects and return the complete fixed file in "patchedCode".'
-        : 'Identify defects; return "patchedCode" only when a concrete safe fix exists, otherwise "".';
+        ? 'Identify all defects and return minimal surgical fixes in "hunks" (leave "patchedCode" as "" when hunks suffice).'
+        : 'Identify defects; return surgical "hunks" only when a concrete safe fix exists, otherwise leave "hunks": [] and "patchedCode": "".';
 
     const sections: string[] = [
       `TASK: ${taskInstruction}`,
@@ -131,7 +151,13 @@ export class PromptBuilder implements IPromptBuilder {
       sections.push(`PRE-DETECTED LOCAL ISSUES (PRIORITIZE FIXING THESE):\n${knownLines}`);
     }
 
-    if (request.sourceText.length > MAX_SOURCE_CHARS) {
+    if (request.verificationFeedback && request.verificationFeedback.trim().length > 0) {
+      sections.push(
+        `PREVIOUS PATCH FAILED LOCAL VERIFICATION — FIX THESE ERRORS:\n${this.truncate(request.verificationFeedback, 2400)}`,
+      );
+    }
+
+    if (request.sourceText.length > sourceBudget) {
       const focusSnippets = this.extractPrioritySnippets(
         request.sourceText,
         request.changeSummary,
@@ -181,15 +207,35 @@ export class PromptBuilder implements IPromptBuilder {
         : 'Validation completed.';
 
     const issues = this.parseIssues(parsed['issues']);
-    const patchedCode =
-      typeof parsed['patchedCode'] === 'string' ? parsed['patchedCode'] : '';
+    const hunks = this.parseHunks(parsed['hunks']);
+
+    let patchedCode = '';
+    let hunkConflicts: string[] | undefined;
+
+    if (hunks.length > 0) {
+      const applied = this.hunkApplier.applyHunks(originalCode, hunks);
+      if (applied.appliedCount > 0) {
+        patchedCode = applied.content;
+      }
+      if (applied.conflicts.length > 0) {
+        hunkConflicts = [...applied.conflicts];
+      }
+    }
+
+    // Fall back to full-file replacement only when surgical hunks produced no edits.
+    if (patchedCode.length === 0 && typeof parsed['patchedCode'] === 'string') {
+      patchedCode = parsed['patchedCode'];
+    }
+
     const hasChanges = patchedCode.length > 0 && patchedCode !== originalCode;
 
     return {
       summary,
       issues,
+      hunks,
       patchedCode: hasChanges ? patchedCode : '',
       hasChanges,
+      hunkConflicts,
     };
   }
 
@@ -206,10 +252,14 @@ export class PromptBuilder implements IPromptBuilder {
 
     const lines: string[] = [];
     for (const sym of summary.addedSymbols.slice(0, 10)) {
-      lines.push(`+ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine}, complexity=${sym.complexity})`);
+      lines.push(
+        `+ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine}, complexity=${sym.complexity})`,
+      );
     }
     for (const sym of summary.modifiedSymbols.slice(0, 10)) {
-      lines.push(`~ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine}, complexity=${sym.complexity})`);
+      lines.push(
+        `~ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine}, complexity=${sym.complexity})`,
+      );
     }
     for (const sym of summary.removedSymbols.slice(0, 10)) {
       lines.push(`- ${sym.kind} ${sym.name}`);
@@ -219,32 +269,39 @@ export class PromptBuilder implements IPromptBuilder {
   }
 
   /**
-   * Formats related dependency file contracts into a compact overview.
+   * Formats related dependency file contracts and optional RAG snippets within a budget.
    *
    * @param relatedFiles - Related context summaries.
    * @param workspaceRoot - Optional root for shortening file paths.
+   * @param budgetChars - Maximum character allowance for dependency context.
    * @returns Formatted dependency block.
    */
   private formatDependencies(
     relatedFiles: readonly DependentFileContext[],
-    workspaceRoot?: string,
+    workspaceRoot: string | undefined,
+    budgetChars: number,
   ): string {
     if (relatedFiles.length === 0) {
       return '- None indexed yet.';
     }
 
-    return relatedFiles
+    const formatted = relatedFiles
       .map((dep) => {
-        const display = workspaceRoot ? path.relative(workspaceRoot, dep.filePath) : path.basename(dep.filePath);
+        const display = workspaceRoot
+          ? path.relative(workspaceRoot, dep.filePath)
+          : path.basename(dep.filePath);
         const exportsText =
           dep.exportedSymbols.length > 0 ? dep.exportedSymbols.slice(0, 10).join(', ') : 'none';
         const sigText =
-          dep.signatures.length > 0
-            ? `\n  sigs: ${dep.signatures.slice(0, 4).join(' | ')}`
-            : '';
-        return `- [${dep.relationship}] ${display} (exports: ${exportsText})${sigText}`;
+          dep.signatures.length > 0 ? `\n  sigs: ${dep.signatures.slice(0, 4).join(' | ')}` : '';
+        const snippetText = dep.snippet
+          ? `\n  snippet: ${this.truncate(dep.snippet, 420)}`
+          : '';
+        return `- [${dep.relationship}] ${display} (exports: ${exportsText})${sigText}${snippetText}`;
       })
       .join('\n');
+
+    return this.truncate(formatted, budgetChars);
   }
 
   /**
@@ -270,6 +327,38 @@ export class PromptBuilder implements IPromptBuilder {
     }
 
     return candidate.slice(firstBrace, lastBrace + 1);
+  }
+
+  /**
+   * Normalizes the `hunks` array from untrusted LLM JSON into strictly typed records.
+   *
+   * @param rawHunks - Unknown value from parsed JSON `hunks` field.
+   * @returns Validated {@link PatchHunk} array.
+   */
+  private parseHunks(rawHunks: unknown): PatchHunk[] {
+    if (!Array.isArray(rawHunks)) {
+      return [];
+    }
+
+    const result: PatchHunk[] = [];
+    for (const item of rawHunks) {
+      if (!this.isRecord(item)) {
+        continue;
+      }
+      const search = item['search'];
+      const replace = item['replace'];
+      if (typeof search !== 'string' || typeof replace !== 'string' || search.length === 0) {
+        continue;
+      }
+      const rawStart = item['startLine'];
+      const startLine =
+        typeof rawStart === 'number' && Number.isFinite(rawStart) && rawStart >= 1
+          ? Math.floor(rawStart)
+          : undefined;
+
+      result.push({ search, replace, startLine });
+    }
+    return result;
   }
 
   /**
@@ -337,7 +426,9 @@ export class PromptBuilder implements IPromptBuilder {
     const blocks: string[] = [];
     for (const sym of candidates) {
       const slice = lines.slice(Math.max(0, sym.startLine - 1), sym.endLine).join('\n');
-      blocks.push(`// ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine})\n${this.truncate(slice, 1800)}`);
+      blocks.push(
+        `// ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine})\n${this.truncate(slice, 1800)}`,
+      );
     }
     return blocks.join('\n\n');
   }

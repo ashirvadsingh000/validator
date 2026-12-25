@@ -1,9 +1,14 @@
 import * as crypto from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { OllamaHealthStatus } from '../ai-bridge/ollama-client';
-import { ValidationIssue, WorkspaceIndexStats } from '../context/types';
-import { PendingPatch } from '../patcher/diff-generator';
+import type { OllamaHealthStatus } from '../ai-bridge/ollama-client';
+import type {
+  ArchitectureReport,
+  InferenceMetrics,
+  ValidationIssue,
+  WorkspaceIndexStats,
+} from '../context/types';
+import type { PendingPatch } from '../patcher/diff-generator';
 
 /**
  * Snapshot rendered inside the Local Security & Quality Report Webview panel.
@@ -11,6 +16,10 @@ import { PendingPatch } from '../patcher/diff-generator';
 export interface ReportSnapshot {
   readonly health: OllamaHealthStatus;
   readonly stats: WorkspaceIndexStats;
+  readonly architecture: ArchitectureReport;
+  readonly cacheStats: { readonly entries: number; readonly hits: number; readonly misses: number };
+  readonly lastMetrics?: InferenceMetrics;
+  readonly parserEngine: 'structural' | 'web-tree-sitter';
   readonly issuesByFile: ReadonlyMap<string, readonly ValidationIssue[]>;
   readonly pendingPatches: readonly PendingPatch[];
 }
@@ -25,13 +34,16 @@ export interface ReportPanelActions {
   onRejectPatch(filePath: string): void;
   onViewDiff(filePath: string): void;
   onReindexWorkspace(): void;
+  onReviewStaged(): void;
+  onExportSarif(): void;
+  onInstallHook(): void;
   onRefresh(): void;
 }
 
 /**
- * Strictly local, zero-telemetry VS Code Webview dashboard summarizing static, contract,
- * and AI findings alongside patch confidence reports. Enforces a strict Content Security Policy
- * and escapes all dynamic values to prevent HTML/script injection.
+ * Strictly local, zero-telemetry VS Code Webview dashboard summarizing static, taint,
+ * contract, policy, architecture (Tarjan SCC), and AI findings alongside patch confidence,
+ * streaming throughput, cache metrics, and SARIF / Git actions.
  */
 export class ReportPanel implements vscode.Disposable {
   private panel: vscode.WebviewPanel | undefined;
@@ -51,7 +63,7 @@ export class ReportPanel implements vscode.Disposable {
   /**
    * Reveals the report panel (creating it on first use) and renders the latest snapshot.
    *
-   * @param snapshot - Current health, index metrics, issues, and pending patches.
+   * @param snapshot - Current health, index, architecture, issues, and pending patches.
    */
   public show(snapshot: ReportSnapshot): void {
     if (this.panel) {
@@ -157,6 +169,15 @@ export class ReportPanel implements vscode.Disposable {
       case 'reindex':
         this.actions.onReindexWorkspace();
         break;
+      case 'reviewStaged':
+        this.actions.onReviewStaged();
+        break;
+      case 'exportSarif':
+        this.actions.onExportSarif();
+        break;
+      case 'installHook':
+        this.actions.onInstallHook();
+        break;
       case 'refresh':
         this.actions.onRefresh();
         break;
@@ -182,18 +203,23 @@ export class ReportPanel implements vscode.Disposable {
       ? snapshot.health.modelAvailable
         ? `Ready (${snapshot.health.configuredModel})`
         : `Missing Model (${snapshot.health.configuredModel})`
-      : 'Offline (Static Checks Active)';
-
+      : 'Offline (Static + Taint Active)';
     const statusClass = snapshot.health.reachable && snapshot.health.modelAvailable ? 'ok' : 'warn';
+
+    const metricsMeta = snapshot.lastMetrics
+      ? `Last Inference: ${snapshot.lastMetrics.cacheHit ? 'CACHE HIT (0ms)' : `${snapshot.lastMetrics.totalMs}ms · TTFT ${snapshot.lastMetrics.ttftMs}ms · ${snapshot.lastMetrics.throughputPerSec} chunks/s`} (${this.escapeHtml(snapshot.lastMetrics.model)})`
+      : 'Last Inference: none yet';
 
     const patchesHtml =
       snapshot.pendingPatches.length === 0
         ? '<p class="muted">No pending self-healing patches.</p>'
         : snapshot.pendingPatches.map((patch) => this.renderPatchCard(patch)).join('');
 
+    const archHtml = this.renderArchitecture(snapshot.architecture);
+
     const issuesHtml =
       totalIssues === 0
-        ? '<p class="muted">No static, contract, or AI issues detected in analyzed files.</p>'
+        ? '<p class="muted">No static, taint, contract, policy, architecture, or AI issues detected.</p>'
         : Array.from(snapshot.issuesByFile.entries())
             .filter(([, list]) => list.length > 0)
             .map(([filePath, list]) => this.renderFileIssues(filePath, list))
@@ -225,7 +251,7 @@ export class ReportPanel implements vscode.Disposable {
     header {
       display: flex;
       justify-content: space-between;
-      align-items: center;
+      align-items: flex-start;
       border-bottom: 1px solid var(--border);
       padding-bottom: 12px;
       margin-bottom: 16px;
@@ -233,7 +259,7 @@ export class ReportPanel implements vscode.Disposable {
       flex-wrap: wrap;
     }
     h1 { font-size: 18px; margin: 0; }
-    h2 { font-size: 14px; margin: 18px 0 8px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    h2 { font-size: 13px; margin: 18px 0 8px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
     .badge {
       display: inline-block;
       font-size: 11px;
@@ -247,7 +273,7 @@ export class ReportPanel implements vscode.Disposable {
     .badge.err { color: #f85149; border-color: #f85149; }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
       gap: 10px;
       margin-bottom: 12px;
     }
@@ -266,13 +292,7 @@ export class ReportPanel implements vscode.Disposable {
       padding: 10px 12px;
       margin-bottom: 10px;
     }
-    .row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     button {
       background: var(--accent);
       color: var(--accent-fg);
@@ -282,17 +302,9 @@ export class ReportPanel implements vscode.Disposable {
       font-size: 12px;
       cursor: pointer;
     }
-    button.secondary {
-      background: transparent;
-      color: inherit;
-      border: 1px solid var(--border);
-    }
+    button.secondary { background: transparent; color: inherit; border: 1px solid var(--border); }
     button:hover { opacity: 0.9; }
-    .issue {
-      border-top: 1px solid var(--border);
-      padding: 6px 0;
-      font-size: 12px;
-    }
+    .issue { border-top: 1px solid var(--border); padding: 6px 0; font-size: 12px; }
     .muted { color: var(--muted); font-size: 12px; }
     .meta { font-size: 11px; color: var(--muted); margin-top: 4px; }
     .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
@@ -301,12 +313,16 @@ export class ReportPanel implements vscode.Disposable {
 <body>
   <header>
     <div>
-      <h1>Local Code Validator Report</h1>
-      <div class="meta">Zero-Telemetry Mode &middot; Endpoint: ${this.escapeHtml(snapshot.health.endpoint)}</div>
+      <h1>Local Code Validator v2.0</h1>
+      <div class="meta">Zero-Telemetry &middot; Endpoint: ${this.escapeHtml(snapshot.health.endpoint)} &middot; Parser: ${this.escapeHtml(snapshot.parserEngine)}</div>
+      <div class="meta">${metricsMeta} &middot; Cache: ${snapshot.cacheStats.hits} hit / ${snapshot.cacheStats.misses} miss (${snapshot.cacheStats.entries} entries)</div>
     </div>
     <div class="actions">
       <span class="badge ${statusClass}">${this.escapeHtml(statusLabel)}</span>
-      <button class="secondary" data-cmd="reindex">Re-index Workspace</button>
+      <button class="secondary" data-cmd="reviewStaged">Review Git Staged</button>
+      <button class="secondary" data-cmd="exportSarif">Export SARIF</button>
+      <button class="secondary" data-cmd="installHook">Install Pre-Commit</button>
+      <button class="secondary" data-cmd="reindex">Re-index</button>
       <button class="secondary" data-cmd="refresh">Refresh</button>
     </div>
   </header>
@@ -315,12 +331,16 @@ export class ReportPanel implements vscode.Disposable {
     <div class="metric"><div class="metric-val">${snapshot.stats.indexedFiles}</div><div class="metric-lbl">Indexed Files</div></div>
     <div class="metric"><div class="metric-val">${snapshot.stats.importEdges}</div><div class="metric-lbl">Import Edges</div></div>
     <div class="metric"><div class="metric-val">${snapshot.stats.providedRoutes}</div><div class="metric-lbl">Backend Routes</div></div>
+    <div class="metric"><div class="metric-val">${snapshot.architecture.circularCycles.length}</div><div class="metric-lbl">SCC Cycles</div></div>
     <div class="metric"><div class="metric-val">${totalIssues}</div><div class="metric-lbl">Active Findings</div></div>
     <div class="metric"><div class="metric-val">${snapshot.pendingPatches.length}</div><div class="metric-lbl">Pending Patches</div></div>
   </div>
 
   <h2>Pending Self-Healing Patches</h2>
   ${patchesHtml}
+
+  <h2>Architecture Insights (Tarjan SCC &amp; Coupling)</h2>
+  ${archHtml}
 
   <h2>Findings by File</h2>
   ${issuesHtml}
@@ -342,15 +362,56 @@ export class ReportPanel implements vscode.Disposable {
   }
 
   /**
-   * Renders a card for a single staged patch with confidence badge and safety warnings.
-   *
-   * @param patch - Staged {@link PendingPatch}.
-   * @returns Escaped HTML fragment.
+   * Renders circular dependency cycles, coupling hotspots, and dead-export candidates.
+   */
+  private renderArchitecture(arch: ArchitectureReport): string {
+    if (
+      arch.circularCycles.length === 0 &&
+      arch.couplingHotspots.length === 0 &&
+      arch.deadExportCandidates.length === 0
+    ) {
+      return '<p class="muted">No circular dependencies, coupling hotspots, or unused exports detected.</p>';
+    }
+
+    const cycleItems = arch.circularCycles
+      .map(
+        (cycle) =>
+          `<div class="issue"><span class="badge warn">CYCLE</span> ${this.escapeHtml(cycle.map((p) => path.basename(p)).join(' ↔ '))}</div>`,
+      )
+      .join('');
+
+    const hotspotItems = arch.couplingHotspots
+      .slice(0, 8)
+      .map(
+        (h) =>
+          `<div class="issue"><span class="badge">COUPLING</span> <strong>${this.escapeHtml(path.basename(h.filePath))}</strong> — fan-in: ${h.fanIn}, fan-out: ${h.fanOut}</div>`,
+      )
+      .join('');
+
+    const deadItems = arch.deadExportCandidates
+      .slice(0, 10)
+      .map(
+        (d) =>
+          `<div class="issue"><span class="badge">EXPORT?</span> <strong>${this.escapeHtml(path.basename(d.filePath))}</strong> exports <code>${this.escapeHtml(d.symbol)}</code> (unreferenced)</div>`,
+      )
+      .join('');
+
+    return `<div class="card">${cycleItems}${hotspotItems}${deadItems}</div>`;
+  }
+
+  /**
+   * Renders a card for a single staged patch with confidence badge and APR verification status.
    */
   private renderPatchCard(patch: PendingPatch): string {
     const fileName = path.basename(patch.filePath);
     const v = patch.validation;
     const badgeClass = v.riskLevel === 'high' ? 'err' : v.riskLevel === 'medium' ? 'warn' : 'ok';
+    const verBadge =
+      v.verificationStatus === 'verified'
+        ? '<span class="badge ok">APR VERIFIED</span>'
+        : v.verificationStatus === 'failed'
+          ? '<span class="badge err">APR FAILED</span>'
+          : '';
     const blockingHtml = v.blockingErrors
       .map((err) => `<div class="meta" style="color:#f85149;">BLOCKED: ${this.escapeHtml(err)}</div>`)
       .join('');
@@ -361,7 +422,10 @@ export class ReportPanel implements vscode.Disposable {
     return `<div class="card">
       <div class="row">
         <strong>${this.escapeHtml(fileName)}</strong>
-        <span class="badge ${badgeClass}">${v.confidenceScore}% confidence &middot; ${this.escapeHtml(v.riskLevel.toUpperCase())} risk</span>
+        <div class="actions" style="margin-top:0;">
+          ${verBadge}
+          <span class="badge ${badgeClass}">${v.confidenceScore}% confidence &middot; ${this.escapeHtml(v.riskLevel.toUpperCase())} risk</span>
+        </div>
       </div>
       <div class="meta">+${v.linesAdded} / -${v.linesRemoved} lines &middot; Resolved ${v.staticIssuesResolved} static issue(s)</div>
       <div class="meta">${this.escapeHtml(patch.proposal.summary)}</div>
@@ -377,10 +441,6 @@ export class ReportPanel implements vscode.Disposable {
 
   /**
    * Renders grouped diagnostic findings for one source file.
-   *
-   * @param filePath - Absolute file path.
-   * @param issues - List of findings on that file.
-   * @returns Escaped HTML fragment.
    */
   private renderFileIssues(filePath: string, issues: readonly ValidationIssue[]): string {
     const fileName = path.basename(filePath);
@@ -412,9 +472,6 @@ export class ReportPanel implements vscode.Disposable {
 
   /**
    * Escapes special HTML characters to prevent XSS in the Webview.
-   *
-   * @param text - Raw dynamic text.
-   * @returns HTML-escaped string.
    */
   private escapeHtml(text: string): string {
     return text
@@ -427,9 +484,6 @@ export class ReportPanel implements vscode.Disposable {
 
   /**
    * Escapes values placed inside HTML attributes.
-   *
-   * @param text - Raw attribute value.
-   * @returns Escaped attribute string.
    */
   private escapeAttr(text: string): string {
     return this.escapeHtml(text);

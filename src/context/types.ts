@@ -78,6 +78,8 @@ export interface FileAstSnapshot {
   readonly apiReferences: readonly ApiReference[];
   /** ISO timestamp when this snapshot was produced. */
   readonly parsedAt: string;
+  /** Engine backend that parsed this snapshot (`structural` or `web-tree-sitter`). */
+  readonly parserEngine?: 'structural' | 'web-tree-sitter';
 }
 
 /**
@@ -105,20 +107,23 @@ export interface DependentFileContext {
   /** Absolute path of the related file. */
   readonly filePath: string;
   /** Relationship between the changed file and this file. */
-  readonly relationship: 'imports' | 'imported-by' | 'api-consumer' | 'api-provider';
+  readonly relationship: 'imports' | 'imported-by' | 'api-consumer' | 'api-provider' | 'rag-match';
   /** Key exported symbols or API routes summarizing the file's contract. */
   readonly exportedSymbols: readonly string[];
   /** Compact symbol signatures to fit within local LLM context windows. */
   readonly signatures: readonly string[];
+  /** Optional relevance snippet surfaced by hybrid local RAG. */
+  readonly snippet?: string;
 }
 
 /**
  * Origin engine that emitted a validation issue.
  */
-export type IssueSource = 'static' | 'contract' | 'ai';
+export type IssueSource = 'static' | 'taint' | 'contract' | 'policy' | 'architecture' | 'ai';
 
 /**
- * Validation issue returned by local static analysis, contract checks, or the local LLM.
+ * Validation issue returned by local static analysis, taint tracking, contract checks,
+ * workspace policy rules, architecture analysis, or the local LLM.
  */
 export interface ValidationIssue {
   /** Severity mapped onto VS Code diagnostics. */
@@ -127,7 +132,7 @@ export interface ValidationIssue {
   readonly message: string;
   /** 1-indexed line number where the issue begins. */
   readonly line: number;
-  /** Optional category (e.g., `security`, `logic`, `contract-mismatch`). */
+  /** Optional category (e.g., `security`, `taint`, `logic`, `contract-mismatch`). */
   readonly category?: string;
   /** Stable rule identifier enabling inline `// validator-ignore: <ruleId>` suppression. */
   readonly ruleId?: string;
@@ -136,9 +141,26 @@ export interface ValidationIssue {
 }
 
 /**
+ * Surgical search-and-replace edit emitted by local LLMs to avoid rewriting entire files.
+ */
+export interface PatchHunk {
+  /** Exact or whitespace-matched source snippet to locate. */
+  readonly search: string;
+  /** Replacement snippet substituted for `search`. */
+  readonly replace: string;
+  /** Optional 1-indexed line hint disambiguating repeated snippets. */
+  readonly startLine?: number;
+}
+
+/**
  * Risk classification computed for a proposed AI self-healing patch.
  */
 export type PatchRiskLevel = 'low' | 'medium' | 'high';
+
+/**
+ * Outcome status of an execution-verified closed-loop APR check.
+ */
+export type VerificationStatus = 'skipped' | 'verified' | 'failed';
 
 /**
  * Quantitative safety and quality evaluation produced before displaying or applying a patch.
@@ -162,6 +184,10 @@ export interface PatchValidationReport {
   readonly blockingErrors: readonly string[];
   /** Non-blocking cautions surfaced to the developer during review. */
   readonly warnings: readonly string[];
+  /** Status of optional closed-loop verification command execution. */
+  readonly verificationStatus?: VerificationStatus;
+  /** Short diagnostic tail captured when verification failed. */
+  readonly verificationSummary?: string;
 }
 
 /**
@@ -176,6 +202,45 @@ export interface WorkspaceIndexStats {
   readonly consumedRoutes: number;
   /** Total number of resolved import edges across indexed files. */
   readonly importEdges: number;
+  /** Number of circular dependency cycles detected via Tarjan's SCC algorithm. */
+  readonly circularCycles?: number;
   /** ISO timestamp of the most recent completed index pass. */
   readonly lastIndexedAt?: string;
+}
+
+/**
+ * Architectural insight report produced by graph analysis (Tarjan SCC, coupling, dead exports).
+ */
+export interface ArchitectureReport {
+  /** Strongly connected dependency cycles containing 2+ files. */
+  readonly circularCycles: readonly (readonly string[])[];
+  /** Files exceeding high fan-in or fan-out coupling thresholds. */
+  readonly couplingHotspots: readonly {
+    readonly filePath: string;
+    readonly fanIn: number;
+    readonly fanOut: number;
+  }[];
+  /** Exported identifiers not referenced by any indexed workspace file. */
+  readonly deadExportCandidates: readonly {
+    readonly filePath: string;
+    readonly symbol: string;
+  }[];
+}
+
+/**
+ * Local streaming inference performance metrics displayed strictly inside VS Code.
+ */
+export interface InferenceMetrics {
+  /** Time to first token in milliseconds. */
+  readonly ttftMs: number;
+  /** Total wall-clock generation latency in milliseconds. */
+  readonly totalMs: number;
+  /** Approximate streamed characters or tokens received. */
+  readonly chunksReceived: number;
+  /** Estimated throughput in chunks/sec. */
+  readonly throughputPerSec: number;
+  /** `true` when fulfilled from the local content-addressed cache. */
+  readonly cacheHit: boolean;
+  /** Model identifier used for this call. */
+  readonly model: string;
 }
