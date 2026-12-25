@@ -1,0 +1,15 @@
+# Currently existing files and directories
+.DS_Store
+/.eslintrc.json
+/.prettierrc
+/.vscode/
+
+/ai_commands_and_standards.md
+/docs/
+/implementation_steps_and_rules.md
+/package.json
+/privacy_policy_and_legal.md
+/project_structure_and_blueprint.md
+
+/user_guide.md
+/webpack.config.js
