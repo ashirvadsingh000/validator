@@ -18,6 +18,8 @@ export interface PatchRequest {
   readonly changeSummary: AstChangeSummary;
   /** Related cross-file contracts retrieved from {@link DependencyMap}. */
   readonly relatedFiles: readonly DependentFileContext[];
+  /** Findings already discovered locally by static/contract analyzers to guide patching. */
+  readonly knownIssues?: readonly ValidationIssue[];
   /** Hint controlling whether the model focuses on quick issue detection or full patch synthesis. */
   readonly mode: 'validate' | 'patch';
 }
@@ -118,6 +120,27 @@ export class PromptBuilder implements IPromptBuilder {
       sections.push(`RECENT DIFF:\n${diffSection}`);
     }
 
+    if (request.knownIssues && request.knownIssues.length > 0) {
+      const knownLines = request.knownIssues
+        .slice(0, 15)
+        .map(
+          (issue) =>
+            `- [${issue.severity.toUpperCase()}] L${issue.line} (${issue.ruleId ?? issue.category ?? 'check'}): ${issue.message}`,
+        )
+        .join('\n');
+      sections.push(`PRE-DETECTED LOCAL ISSUES (PRIORITIZE FIXING THESE):\n${knownLines}`);
+    }
+
+    if (request.sourceText.length > MAX_SOURCE_CHARS) {
+      const focusSnippets = this.extractPrioritySnippets(
+        request.sourceText,
+        request.changeSummary,
+      );
+      if (focusSnippets.length > 0) {
+        sections.push(`HIGH-PRIORITY MODIFIED SYMBOLS:\n${focusSnippets}`);
+      }
+    }
+
     sections.push(`RELATED WORKSPACE FILES:\n${dependenciesSection}`);
     sections.push(`FULL SOURCE:\n${sourceSection}`);
 
@@ -183,10 +206,10 @@ export class PromptBuilder implements IPromptBuilder {
 
     const lines: string[] = [];
     for (const sym of summary.addedSymbols.slice(0, 10)) {
-      lines.push(`+ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine})`);
+      lines.push(`+ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine}, complexity=${sym.complexity})`);
     }
     for (const sym of summary.modifiedSymbols.slice(0, 10)) {
-      lines.push(`~ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine})`);
+      lines.push(`~ ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine}, complexity=${sym.complexity})`);
     }
     for (const sym of summary.removedSymbols.slice(0, 10)) {
       lines.push(`- ${sym.kind} ${sym.name}`);
@@ -290,10 +313,33 @@ export class PromptBuilder implements IPromptBuilder {
         line,
         message: rawMessage.trim(),
         category,
+        source: 'ai',
       });
     }
 
     return result;
+  }
+
+  /**
+   * Extracts the highest-complexity modified/added symbol blocks when a file exceeds the
+   * local model character budget so critical context is never lost to truncation.
+   *
+   * @param sourceText - Complete file source text.
+   * @param summary - Change summary containing symbol line ranges and complexity scores.
+   * @returns Compact concatenated snippet string.
+   */
+  private extractPrioritySnippets(sourceText: string, summary: AstChangeSummary): string {
+    const lines = sourceText.split(/\r?\n/);
+    const candidates = [...summary.modifiedSymbols, ...summary.addedSymbols]
+      .sort((a, b) => b.complexity - a.complexity)
+      .slice(0, 3);
+
+    const blocks: string[] = [];
+    for (const sym of candidates) {
+      const slice = lines.slice(Math.max(0, sym.startLine - 1), sym.endLine).join('\n');
+      blocks.push(`// ${sym.kind} ${sym.name} (L${sym.startLine}-L${sym.endLine})\n${this.truncate(slice, 1800)}`);
+    }
+    return blocks.join('\n\n');
   }
 
   /**

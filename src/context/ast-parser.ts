@@ -357,6 +357,7 @@ export class AstParser implements IAstParser {
           endLine: endIndex + 1,
           signature: trimmed.slice(0, 140),
           bodyHash: this.sha256(bodySlice),
+          complexity: this.estimateComplexity(bodySlice),
         });
         break;
       }
@@ -367,6 +368,8 @@ export class AstParser implements IAstParser {
 
   /**
    * Finds the closing line index for a brace-delimited block starting at `startIndex`.
+   * Ignores braces inside single/double/template strings and line/block comments so
+   * symbol boundaries remain accurate on complex real-world code.
    *
    * @param lines - All source lines.
    * @param startIndex - 0-indexed line containing the declaration header.
@@ -375,13 +378,70 @@ export class AstParser implements IAstParser {
   private findBraceBlockEnd(lines: readonly string[], startIndex: number): number {
     let depth = 0;
     let sawOpeningBrace = false;
+    let inBlockComment = false;
+    let inTemplateString = false;
 
     for (let i = startIndex; i < lines.length; i += 1) {
       const line = lines[i];
       if (line === undefined) {
         continue;
       }
-      for (const ch of line) {
+
+      let inSingle = false;
+      let inDouble = false;
+
+      for (let j = 0; j < line.length; j += 1) {
+        const ch = line[j];
+        const next = j + 1 < line.length ? line[j + 1] : '';
+        const prev = j > 0 ? line[j - 1] : '';
+
+        if (inBlockComment) {
+          if (ch === '*' && next === '/') {
+            inBlockComment = false;
+            j += 1;
+          }
+          continue;
+        }
+        if (inSingle) {
+          if (ch === "'" && prev !== '\\') {
+            inSingle = false;
+          }
+          continue;
+        }
+        if (inDouble) {
+          if (ch === '"' && prev !== '\\') {
+            inDouble = false;
+          }
+          continue;
+        }
+        if (inTemplateString) {
+          if (ch === '`' && prev !== '\\') {
+            inTemplateString = false;
+          }
+          continue;
+        }
+
+        if (ch === '/' && next === '/') {
+          break;
+        }
+        if (ch === '/' && next === '*') {
+          inBlockComment = true;
+          j += 1;
+          continue;
+        }
+        if (ch === "'") {
+          inSingle = true;
+          continue;
+        }
+        if (ch === '"') {
+          inDouble = true;
+          continue;
+        }
+        if (ch === '`') {
+          inTemplateString = true;
+          continue;
+        }
+
         if (ch === '{') {
           depth += 1;
           sawOpeningBrace = true;
@@ -392,6 +452,7 @@ export class AstParser implements IAstParser {
           }
         }
       }
+
       // Avoid spanning the whole file for single-line arrow functions or type aliases.
       if (!sawOpeningBrace && line.trimEnd().endsWith(';')) {
         return i;
@@ -402,6 +463,20 @@ export class AstParser implements IAstParser {
     }
 
     return Math.min(lines.length - 1, startIndex + 25);
+  }
+
+  /**
+   * Computes a lightweight cyclomatic complexity heuristic from control-flow keywords
+   * and logical branch operators so prompts prioritize risky modified symbols.
+   *
+   * @param bodyText - Source text of the symbol block.
+   * @returns Estimated complexity score (minimum `1`).
+   */
+  private estimateComplexity(bodyText: string): number {
+    const branchMatches = bodyText.match(
+      /\b(?:if|else\s+if|for|while|case|catch|elif|except)\b|\?\s*[^:?]+\s*:|&&|\|\|/g,
+    );
+    return 1 + (branchMatches?.length ?? 0);
   }
 
   /**

@@ -5,6 +5,7 @@ import * as path from 'path';
 import { createTwoFilesPatch } from 'diff';
 import * as vscode from 'vscode';
 import { PatchProposal } from '../ai-bridge/prompt-builder';
+import { PatchValidationReport } from '../context/types';
 import { ILogger } from '../utils/logger';
 
 /**
@@ -26,6 +27,8 @@ export interface PendingPatch {
   readonly unifiedDiff: string;
   /** Validated proposal metadata (summary and issue list). */
   readonly proposal: PatchProposal;
+  /** Pre-flight structural safety and confidence report for this patch. */
+  readonly validation: PatchValidationReport;
   /** Virtual document URI shown on the right side of the VS Code diff editor. */
   readonly virtualUri: vscode.Uri;
   /** ISO timestamp when the patch was staged. */
@@ -42,12 +45,14 @@ export interface IDiffGenerator extends vscode.Disposable {
    * @param targetUri - Workspace file URI being patched.
    * @param originalContent - Exact file contents before the patch.
    * @param proposal - Validated LLM patch proposal.
+   * @param validation - Safety and confidence evaluation from {@link PatchValidator}.
    * @returns The staged {@link PendingPatch}.
    */
   showSideBySideDiff(
     targetUri: vscode.Uri,
     originalContent: string,
     proposal: PatchProposal,
+    validation: PatchValidationReport,
   ): Promise<PendingPatch>;
 
   /**
@@ -124,6 +129,7 @@ export class DiffGenerator implements IDiffGenerator, vscode.TextDocumentContent
     targetUri: vscode.Uri,
     originalContent: string,
     proposal: PatchProposal,
+    validation: PatchValidationReport,
   ): Promise<PendingPatch> {
     const filePath = path.resolve(targetUri.fsPath);
     const baseName = path.basename(filePath);
@@ -146,6 +152,7 @@ export class DiffGenerator implements IDiffGenerator, vscode.TextDocumentContent
       proposedContent: proposal.patchedCode,
       unifiedDiff,
       proposal,
+      validation,
       virtualUri,
       createdAt: new Date().toISOString(),
     };
@@ -156,7 +163,8 @@ export class DiffGenerator implements IDiffGenerator, vscode.TextDocumentContent
     // Notify any already-open virtual diff tab to repaint with the latest proposal.
     this.onDidChangeEmitter.fire(virtualUri);
 
-    const title = `Self-Healing Diff: ${baseName} (Original ↔ Proposed)`;
+    const riskBadge = validation.riskLevel.toUpperCase();
+    const title = `Self-Healing Diff: ${baseName} (+${validation.linesAdded}/-${validation.linesRemoved} · ${validation.confidenceScore}% · ${riskBadge})`;
     await vscode.commands.executeCommand('vscode.diff', targetUri, virtualUri, title, {
       preview: true,
     });
@@ -164,6 +172,9 @@ export class DiffGenerator implements IDiffGenerator, vscode.TextDocumentContent
     this.logger.info('Opened side-by-side self-healing diff preview.', {
       file: baseName,
       issueCount: proposal.issues.length,
+      confidenceScore: validation.confidenceScore,
+      riskLevel: validation.riskLevel,
+      isSafe: validation.isSafe,
     });
 
     return pending;

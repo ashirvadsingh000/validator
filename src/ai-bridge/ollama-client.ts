@@ -36,13 +36,15 @@ export interface IOllamaClient {
   checkHealth(): Promise<OllamaHealthStatus>;
 
   /**
-   * Sends a structured prompt to the local Ollama `/api/generate` endpoint with retries and timeout.
+   * Sends a structured prompt to the local Ollama `/api/generate` endpoint with retries,
+   * timeout, and optional {@link AbortSignal} cancellation.
    *
    * @param prompt - System and user prompts assembled by {@link PromptBuilder}.
+   * @param signal - Optional cancellation signal fired when newer edits supersede this request.
    * @returns Raw string content emitted by the model.
-   * @throws {ValidatorError} On non-local endpoint, timeout, unreachable daemon, or HTTP failure.
+   * @throws {ValidatorError} On non-local endpoint, timeout, abort, unreachable daemon, or HTTP failure.
    */
-  generate(prompt: BuiltPrompt): Promise<string>;
+  generate(prompt: BuiltPrompt, signal?: AbortSignal): Promise<string>;
 }
 
 /**
@@ -130,10 +132,11 @@ export class OllamaClient implements IOllamaClient {
   /**
    * {@inheritDoc IOllamaClient.generate}
    */
-  public async generate(prompt: BuiltPrompt): Promise<string> {
+  public async generate(prompt: BuiltPrompt, signal?: AbortSignal): Promise<string> {
     const config = this.configService.getConfig();
     // Re-validate immediately before opening any socket as defense in depth.
     const endpointUrl = assertLocalEndpoint(config.ollamaEndpoint);
+    const effectiveTimeoutMs = config.requestTimeoutMs || this.timeoutMs;
 
     const payload = JSON.stringify({
       model: config.model,
@@ -149,13 +152,22 @@ export class OllamaClient implements IOllamaClient {
     let lastError: ValidatorError | undefined;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      if (signal?.aborted) {
+        throw new ValidatorError(
+          ValidatorErrorCode.OLLAMA_TIMEOUT,
+          'Local Ollama request was cancelled by newer edits or user action.',
+          { cancelled: true },
+        );
+      }
+
       try {
         const rawBody = await this.performRequest(
           endpointUrl,
           '/api/generate',
           'POST',
           payload,
-          this.timeoutMs,
+          effectiveTimeoutMs,
+          signal,
         );
         return this.extractGenerateResponse(rawBody);
       } catch (error: unknown) {
@@ -170,13 +182,19 @@ export class OllamaClient implements IOllamaClient {
               );
         lastError = validatorError;
 
-        // Do not retry non-local blocks or malformed responses.
-        if (!this.isRetryable(validatorError) || attempt === this.maxRetries) {
-          this.logger.error('Local Ollama inference failed.', validatorError, {
-            attempt: attempt + 1,
-            maxAttempts: this.maxRetries + 1,
-            model: config.model,
-          });
+        // Do not retry user cancellations, non-local blocks, or malformed responses.
+        if (
+          validatorError.context['cancelled'] === true ||
+          !this.isRetryable(validatorError) ||
+          attempt === this.maxRetries
+        ) {
+          if (validatorError.context['cancelled'] !== true) {
+            this.logger.error('Local Ollama inference failed.', validatorError, {
+              attempt: attempt + 1,
+              maxAttempts: this.maxRetries + 1,
+              model: config.model,
+            });
+          }
           throw validatorError;
         }
 
@@ -186,7 +204,7 @@ export class OllamaClient implements IOllamaClient {
           backoffMs,
           code: validatorError.code,
         });
-        await this.delay(backoffMs);
+        await this.delay(backoffMs, signal);
       }
     }
 
@@ -216,6 +234,7 @@ export class OllamaClient implements IOllamaClient {
     method: 'GET' | 'POST',
     body: string | undefined,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<string> {
     const requestUrl = new URL(apiPath, baseUrl);
     const transport = requestUrl.protocol === 'https:' ? https : http;
@@ -229,6 +248,22 @@ export class OllamaClient implements IOllamaClient {
     }
 
     return new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const cleanupAbort = (): void => {
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const settleReject = (err: ValidatorError): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanupAbort();
+        reject(err);
+      };
+
       const req = transport.request(
         {
           protocol: requestUrl.protocol,
@@ -243,6 +278,12 @@ export class OllamaClient implements IOllamaClient {
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
           res.on('end', () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            cleanupAbort();
+
             const responseText = Buffer.concat(chunks).toString('utf8');
             const statusCode = res.statusCode ?? 0;
 
@@ -261,9 +302,28 @@ export class OllamaClient implements IOllamaClient {
         },
       );
 
+      const onAbort = (): void => {
+        req.destroy();
+        settleReject(
+          new ValidatorError(
+            ValidatorErrorCode.OLLAMA_TIMEOUT,
+            'Local Ollama request was cancelled by newer edits or user action.',
+            { cancelled: true, path: apiPath },
+          ),
+        );
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       req.on('timeout', () => {
         req.destroy();
-        reject(
+        settleReject(
           new ValidatorError(
             ValidatorErrorCode.OLLAMA_TIMEOUT,
             `Local Ollama request timed out after ${timeoutMs}ms.`,
@@ -273,7 +333,7 @@ export class OllamaClient implements IOllamaClient {
       });
 
       req.on('error', (err: Error) => {
-        reject(
+        settleReject(
           new ValidatorError(
             ValidatorErrorCode.OLLAMA_UNREACHABLE,
             `Could not connect to local Ollama at ${baseUrl.toString()}: ${err.message}`,
@@ -384,14 +444,33 @@ export class OllamaClient implements IOllamaClient {
   }
 
   /**
-   * Asynchronous sleep helper used between exponential backoff retries.
+   * Asynchronous sleep helper that aborts promptly when `signal` fires.
    *
    * @param ms - Milliseconds to wait.
-   * @returns Promise resolved after `ms` milliseconds.
+   * @param signal - Optional cancellation signal.
+   * @returns Promise resolved after `ms` milliseconds or immediately on abort.
    */
-  private delay(ms: number): Promise<void> {
+  private delay(ms: number, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
-      setTimeout(resolve, ms);
+      const timer = setTimeout(() => {
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve();
+      }, ms);
+
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
   }
 }

@@ -3,7 +3,7 @@ import * as path from 'path';
 import type * as vscode from 'vscode';
 import { ILogger } from '../utils/logger';
 import { sanitizeAgainstRoots } from '../utils/path-security';
-import { DependentFileContext, FileAstSnapshot } from './types';
+import { DependentFileContext, FileAstSnapshot, WorkspaceIndexStats } from './types';
 
 /**
  * Contract for tracking module imports and full-stack API relationships across the workspace.
@@ -32,6 +32,26 @@ export interface IDependencyMap extends vscode.Disposable {
    * @returns Ordered array of {@link DependentFileContext} records.
    */
   getRelatedContext(filePath: string, maxResults?: number): DependentFileContext[];
+
+  /**
+   * Returns a read-only map of every indexed backend route path to its registered HTTP methods.
+   * Enables instant offline contract mismatch detection against frontend callers.
+   *
+   * @returns Map of normalized route path to supported uppercase HTTP method names.
+   */
+  getProvidedRoutes(): ReadonlyMap<string, ReadonlySet<string>>;
+
+  /**
+   * Returns aggregate metrics describing the current workspace index.
+   *
+   * @returns {@link WorkspaceIndexStats} snapshot.
+   */
+  getStats(): WorkspaceIndexStats;
+
+  /**
+   * Records the completion timestamp of a workspace-wide indexing pass.
+   */
+  markIndexCompleted(): void;
 }
 
 /**
@@ -59,8 +79,10 @@ export class DependencyMap implements IDependencyMap {
   private readonly reverseDependents = new Map<string, Set<string>>();
   private readonly routeProviders = new Map<string, Set<string>>();
   private readonly routeConsumers = new Map<string, Set<string>>();
+  private readonly routeMethodsByFile = new Map<string, Map<string, Set<string>>>();
   private readonly routesProvidedByFile = new Map<string, Set<string>>();
   private readonly routesConsumedByFile = new Map<string, Set<string>>();
+  private lastIndexedAt?: string;
 
   /**
    * Constructs a new {@link DependencyMap}.
@@ -105,12 +127,17 @@ export class DependencyMap implements IDependencyMap {
 
     const provided = new Set<string>();
     const consumed = new Set<string>();
+    const fileMethods = new Map<string, Set<string>>();
     for (const ref of snapshot.apiReferences) {
       if (ref.role === 'provider') {
         provided.add(ref.routePath);
         const providers = this.routeProviders.get(ref.routePath) ?? new Set<string>();
         providers.add(filePath);
         this.routeProviders.set(ref.routePath, providers);
+
+        const methods = fileMethods.get(ref.routePath) ?? new Set<string>();
+        methods.add(ref.method);
+        fileMethods.set(ref.routePath, methods);
       } else {
         consumed.add(ref.routePath);
         const consumers = this.routeConsumers.get(ref.routePath) ?? new Set<string>();
@@ -118,6 +145,7 @@ export class DependencyMap implements IDependencyMap {
         this.routeConsumers.set(ref.routePath, consumers);
       }
     }
+    this.routeMethodsByFile.set(filePath, fileMethods);
     this.routesProvidedByFile.set(filePath, provided);
     this.routesConsumedByFile.set(filePath, consumed);
 
@@ -188,6 +216,48 @@ export class DependencyMap implements IDependencyMap {
   }
 
   /**
+   * {@inheritDoc IDependencyMap.getProvidedRoutes}
+   */
+  public getProvidedRoutes(): ReadonlyMap<string, ReadonlySet<string>> {
+    const merged = new Map<string, Set<string>>();
+    for (const fileRoutes of this.routeMethodsByFile.values()) {
+      for (const [routePath, methods] of fileRoutes.entries()) {
+        const target = merged.get(routePath) ?? new Set<string>();
+        for (const method of methods) {
+          target.add(method);
+        }
+        merged.set(routePath, target);
+      }
+    }
+    return merged;
+  }
+
+  /**
+   * {@inheritDoc IDependencyMap.getStats}
+   */
+  public getStats(): WorkspaceIndexStats {
+    let importEdges = 0;
+    for (const targets of this.forwardImports.values()) {
+      importEdges += targets.size;
+    }
+
+    return {
+      indexedFiles: this.exportsByFile.size,
+      providedRoutes: this.routeProviders.size,
+      consumedRoutes: this.routeConsumers.size,
+      importEdges,
+      lastIndexedAt: this.lastIndexedAt,
+    };
+  }
+
+  /**
+   * {@inheritDoc IDependencyMap.markIndexCompleted}
+   */
+  public markIndexCompleted(): void {
+    this.lastIndexedAt = new Date().toISOString();
+  }
+
+  /**
    * Releases all in-memory graph maps to avoid retaining references after deactivation.
    */
   public dispose(): void {
@@ -197,6 +267,7 @@ export class DependencyMap implements IDependencyMap {
     this.reverseDependents.clear();
     this.routeProviders.clear();
     this.routeConsumers.clear();
+    this.routeMethodsByFile.clear();
     this.routesProvidedByFile.clear();
     this.routesConsumedByFile.clear();
   }
@@ -220,6 +291,8 @@ export class DependencyMap implements IDependencyMap {
       }
       this.forwardImports.delete(filePath);
     }
+
+    this.routeMethodsByFile.delete(filePath);
 
     const oldProvided = this.routesProvidedByFile.get(filePath);
     if (oldProvided) {
