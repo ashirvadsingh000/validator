@@ -26,6 +26,8 @@ export interface ParsedSymbol {
   readonly signature: string;
   /** Deterministic hash of the symbol's body used to detect modifications across saves. */
   readonly bodyHash: string;
+  /** Heuristic cyclomatic complexity score used to prioritize risky symbols in prompts. */
+  readonly complexity: number;
 }
 
 /**
@@ -41,7 +43,7 @@ export interface ParsedImport {
 }
 
 /**
- * Represents a frontend HTTP request site referencing a backend route path.
+ * Represents a frontend HTTP request site or backend route handler referencing an API path.
  */
 export interface ApiReference {
   /** Normalized route path prefix (e.g., `/api/users`). */
@@ -111,7 +113,12 @@ export interface DependentFileContext {
 }
 
 /**
- * Validation issue returned by the local LLM or static safety checks.
+ * Origin engine that emitted a validation issue.
+ */
+export type IssueSource = 'static' | 'contract' | 'ai';
+
+/**
+ * Validation issue returned by local static analysis, contract checks, or the local LLM.
  */
 export interface ValidationIssue {
   /** Severity mapped onto VS Code diagnostics. */
@@ -122,4 +129,53 @@ export interface ValidationIssue {
   readonly line: number;
   /** Optional category (e.g., `security`, `logic`, `contract-mismatch`). */
   readonly category?: string;
+  /** Stable rule identifier enabling inline `// validator-ignore: <ruleId>` suppression. */
+  readonly ruleId?: string;
+  /** Engine that produced this finding. */
+  readonly source?: IssueSource;
+}
+
+/**
+ * Risk classification computed for a proposed AI self-healing patch.
+ */
+export type PatchRiskLevel = 'low' | 'medium' | 'high';
+
+/**
+ * Quantitative safety and quality evaluation produced before displaying or applying a patch.
+ */
+export interface PatchValidationReport {
+  /** `true` when the patch passes critical structural and placeholder checks. */
+  readonly isSafe: boolean;
+  /** Confidence score between `0` and `100`. */
+  readonly confidenceScore: number;
+  /** Overall risk classification based on diff magnitude and warning flags. */
+  readonly riskLevel: PatchRiskLevel;
+  /** Number of lines added relative to original source. */
+  readonly linesAdded: number;
+  /** Number of lines removed relative to original source. */
+  readonly linesRemoved: number;
+  /** Count of previously flagged static issues that disappear in the proposed code. */
+  readonly staticIssuesResolved: number;
+  /** Count of newly introduced static issues detected in the proposed code. */
+  readonly staticIssuesIntroduced: number;
+  /** Blocking errors preventing automatic acceptance without manual override. */
+  readonly blockingErrors: readonly string[];
+  /** Non-blocking cautions surfaced to the developer during review. */
+  readonly warnings: readonly string[];
+}
+
+/**
+ * Aggregate metrics summarizing the local workspace dependency index.
+ */
+export interface WorkspaceIndexStats {
+  /** Total number of source files indexed. */
+  readonly indexedFiles: number;
+  /** Total number of unique backend API routes discovered. */
+  readonly providedRoutes: number;
+  /** Total number of unique frontend API paths referenced. */
+  readonly consumedRoutes: number;
+  /** Total number of resolved import edges across indexed files. */
+  readonly importEdges: number;
+  /** ISO timestamp of the most recent completed index pass. */
+  readonly lastIndexedAt?: string;
 }

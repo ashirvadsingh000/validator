@@ -13,8 +13,16 @@ export interface ValidatorConfig {
   readonly model: string;
   /** File-change debounce delay in milliseconds. */
   readonly debounceMs: number;
-  /** Whether background validation runs automatically on debounced edits/saves. */
+  /** Whether background LLM validation runs automatically on debounced edits/saves. */
   readonly enableAutoValidation: boolean;
+  /** Whether instant offline static security/logic checks run on every debounced change. */
+  readonly enableStaticAnalysis: boolean;
+  /** Whether the workspace dependency graph is pre-indexed on activation. */
+  readonly enableWorkspaceIndexing: boolean;
+  /** Upper bound on workspace source files scanned during background indexing. */
+  readonly maxIndexedFiles: number;
+  /** Per-attempt local Ollama request timeout in milliseconds. */
+  readonly requestTimeoutMs: number;
   /** Low sampling temperature promoting deterministic JSON patches. */
   readonly temperature: number;
   /** Minimum severity emitted by the local logger. */
@@ -46,6 +54,10 @@ const DEFAULT_CONFIG: ValidatorConfig = {
   model: 'codellama',
   debounceMs: 1500,
   enableAutoValidation: true,
+  enableStaticAnalysis: true,
+  enableWorkspaceIndexing: true,
+  maxIndexedFiles: 400,
+  requestTimeoutMs: 30000,
   temperature: 0.1,
   logLevel: 'info',
 };
@@ -54,6 +66,10 @@ const VALID_LOG_LEVELS: ReadonlySet<LogLevel> = new Set(['debug', 'info', 'warn'
 const MODEL_NAME_PATTERN = /^[a-zA-Z0-9._:/-]+$/;
 const MIN_DEBOUNCE_MS = 250;
 const MAX_DEBOUNCE_MS = 30000;
+const MIN_INDEX_FILES = 25;
+const MAX_INDEX_FILES = 5000;
+const MIN_TIMEOUT_MS = 3000;
+const MAX_TIMEOUT_MS = 180000;
 
 /**
  * Manages extension settings with strict validation and loopback-only enforcement.
@@ -132,11 +148,35 @@ export class ConfigService implements IConfigService {
     const model = this.validateModelName(modelRaw);
 
     const debounceRaw = raw.get<number>('debounceMs', DEFAULT_CONFIG.debounceMs);
-    const debounceMs = this.clampDebounce(debounceRaw);
+    const debounceMs = this.clampNumber(debounceRaw, MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS, 'debounceMs');
 
     const enableAutoValidation = raw.get<boolean>(
       'enableAutoValidation',
       DEFAULT_CONFIG.enableAutoValidation,
+    );
+    const enableStaticAnalysis = raw.get<boolean>(
+      'enableStaticAnalysis',
+      DEFAULT_CONFIG.enableStaticAnalysis,
+    );
+    const enableWorkspaceIndexing = raw.get<boolean>(
+      'enableWorkspaceIndexing',
+      DEFAULT_CONFIG.enableWorkspaceIndexing,
+    );
+
+    const maxIndexedRaw = raw.get<number>('maxIndexedFiles', DEFAULT_CONFIG.maxIndexedFiles);
+    const maxIndexedFiles = this.clampIntegerSafe(
+      maxIndexedRaw,
+      MIN_INDEX_FILES,
+      MAX_INDEX_FILES,
+      DEFAULT_CONFIG.maxIndexedFiles,
+    );
+
+    const timeoutRaw = raw.get<number>('requestTimeoutMs', DEFAULT_CONFIG.requestTimeoutMs);
+    const requestTimeoutMs = this.clampIntegerSafe(
+      timeoutRaw,
+      MIN_TIMEOUT_MS,
+      MAX_TIMEOUT_MS,
+      DEFAULT_CONFIG.requestTimeoutMs,
     );
 
     const temperatureRaw = raw.get<number>('temperature', DEFAULT_CONFIG.temperature);
@@ -150,6 +190,10 @@ export class ConfigService implements IConfigService {
       model,
       debounceMs,
       enableAutoValidation,
+      enableStaticAnalysis,
+      enableWorkspaceIndexing,
+      maxIndexedFiles,
+      requestTimeoutMs,
       temperature,
       logLevel,
     };
@@ -171,19 +215,39 @@ export class ConfigService implements IConfigService {
   }
 
   /**
-   * Bounds debounce delay between 250ms and 30000ms to prevent LLM flooding or frozen UX.
+   * Bounds a numeric setting strictly and raises {@link ValidatorError} for non-finite inputs.
    *
-   * @param candidate - Raw debounce value in milliseconds.
-   * @returns Bounded integer delay in milliseconds.
+   * @param candidate - Raw numeric value.
+   * @param min - Minimum allowed value.
+   * @param max - Maximum allowed value.
+   * @param settingName - Setting key included in error message.
+   * @returns Bounded integer value.
+   * @throws {ValidatorError} If `candidate` is `NaN` or infinite.
    */
-  private clampDebounce(candidate: number): number {
+  private clampNumber(candidate: number, min: number, max: number, settingName: string): number {
     if (!Number.isFinite(candidate)) {
       throw new ValidatorError(
         ValidatorErrorCode.CONFIG_INVALID,
-        'validator.debounceMs must be a finite number.',
+        `validator.${settingName} must be a finite number.`,
       );
     }
-    return Math.min(MAX_DEBOUNCE_MS, Math.max(MIN_DEBOUNCE_MS, Math.round(candidate)));
+    return Math.min(max, Math.max(min, Math.round(candidate)));
+  }
+
+  /**
+   * Bounds an integer setting safely, reverting to `fallback` if invalid.
+   *
+   * @param candidate - Raw numeric value.
+   * @param min - Minimum permitted integer.
+   * @param max - Maximum permitted integer.
+   * @param fallback - Default value when input is non-finite.
+   * @returns Bounded integer value.
+   */
+  private clampIntegerSafe(candidate: number, min: number, max: number, fallback: number): number {
+    if (!Number.isFinite(candidate)) {
+      return fallback;
+    }
+    return Math.min(max, Math.max(min, Math.round(candidate)));
   }
 
   /**
